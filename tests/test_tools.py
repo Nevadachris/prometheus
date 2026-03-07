@@ -11,6 +11,7 @@ from prometheus.tools.registry import ToolRegistry
 from prometheus.tools.file_system import FileReadTool, FileWriteTool
 from prometheus.tools.journal import JournalTool
 from prometheus.tools.code_executor import CodeExecutorTool
+from prometheus.tools.api_caller import APICallerTool
 
 
 # ── Test Tool Implementation ─────────────────────────────────────────────────
@@ -337,3 +338,48 @@ class TestCodeExecutorTool:
         assert tool.name == "execute_code"
         assert "competence" in tool.drives
         assert "curiosity" in tool.drives
+
+
+# ── API Caller Tool Tests ───────────────────────────────────────────────────
+
+
+class TestAPICallerTool:
+    """Tests for the API caller tool."""
+
+    @pytest.fixture
+    def tool(self) -> APICallerTool:
+        return APICallerTool(timeout=5.0)
+
+    @pytest.fixture
+    def restricted_tool(self) -> APICallerTool:
+        return APICallerTool(timeout=5.0, allowed_domains=["example.com"])
+
+    @pytest.mark.asyncio
+    async def test_execute_no_url(self, tool: APICallerTool) -> None:
+        result = await tool.execute()
+        assert not result.success
+
+    @pytest.mark.asyncio
+    async def test_execute_unsupported_method(self, tool: APICallerTool) -> None:
+        result = await tool.execute(url="https://example.com", method="DELETE")
+        assert not result.success
+        assert "Unsupported" in result.error
+
+    @pytest.mark.asyncio
+    async def test_domain_restriction(self, restricted_tool: APICallerTool) -> None:
+        result = await restricted_tool.execute(url="https://evil.com/api")
+        assert not result.success
+        assert "not allowed" in result.error
+
+    @pytest.mark.asyncio
+    async def test_domain_allowed(self, restricted_tool: APICallerTool) -> None:
+        # This will likely fail to connect but should pass domain check
+        result = await restricted_tool.execute(url="https://example.com/api")
+        # Either succeeds or fails with connection error, not domain error
+        if not result.success:
+            assert "not allowed" not in result.error
+
+    def test_tool_metadata(self, tool: APICallerTool) -> None:
+        assert tool.name == "api_call"
+        assert "curiosity" in tool.drives
+        assert "competence" in tool.drives
