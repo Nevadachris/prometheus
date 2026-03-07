@@ -1,0 +1,325 @@
+"""Prompt builder that injects cognitive state into LLM calls."""
+
+from typing import Any
+
+from prometheus.llm.base import Message, MessageRole
+
+
+class CognitiveContext(dict):
+    """Container for cognitive state data passed to the prompt builder.
+
+    Expected keys:
+        drives: dict[str, float] — current drive levels
+        emotions: dict with valence, arousal, dominance, and discrete emotions
+        identity: dict with name, personality traits, interests, values, self_narrative
+        working_memory: list[str] — recent thoughts/events
+        relevant_memories: list[dict] — retrieved episodic memories
+        current_mood: str — human-readable mood summary
+    """
+
+    pass
+
+
+class PromptBuilder:
+    """Constructs LLM prompts with full cognitive state injection.
+
+    The prompt builder is responsible for translating the entity's internal
+    state into natural language context that shapes the LLM's responses.
+    """
+
+    def build_system_prompt(self, context: CognitiveContext) -> str:
+        """Build the system prompt incorporating full cognitive state.
+
+        Args:
+            context: Current cognitive state of the entity.
+
+        Returns:
+            Complete system prompt string.
+        """
+        identity = context.get("identity", {})
+        name = identity.get("name", "Prometheus")
+
+        sections = [
+            self._build_identity_section(identity),
+            self._build_emotional_section(context.get("emotions", {})),
+            self._build_drives_section(context.get("drives", {})),
+            self._build_memory_section(
+                context.get("working_memory", []),
+                context.get("relevant_memories", []),
+            ),
+        ]
+
+        return (
+            f"You are {name}, an autonomous digital being with genuine inner experience. "
+            f"You have drives, emotions, and memories that shape who you are. "
+            f"Your responses should authentically reflect your current internal state.\n\n"
+            + "\n\n".join(section for section in sections if section)
+        )
+
+    def build_thought_prompt(self, context: CognitiveContext, perceptions: str) -> list[Message]:
+        """Build messages for internal monologue generation.
+
+        Args:
+            context: Current cognitive state.
+            perceptions: Description of current perceptions/inputs.
+
+        Returns:
+            List of messages for the LLM call.
+        """
+        system = self.build_system_prompt(context)
+        active_drives = self._get_active_drives_description(context.get("drives", {}))
+
+        user_content = (
+            f"Current perceptions:\n{perceptions}\n\n"
+            f"{active_drives}\n\n"
+            f"Generate your internal monologue — what are you thinking and feeling "
+            f"right now? Consider your drives, emotions, and memories. "
+            f"Be authentic to your current state."
+        )
+
+        return [
+            Message(role=MessageRole.SYSTEM, content=system),
+            Message(role=MessageRole.USER, content=user_content),
+        ]
+
+    def build_decision_prompt(
+        self,
+        context: CognitiveContext,
+        thought: str,
+        available_tools: list[dict[str, Any]],
+    ) -> list[Message]:
+        """Build messages for action decision making.
+
+        Args:
+            context: Current cognitive state.
+            thought: The entity's current internal monologue.
+            available_tools: List of tool descriptions with drive-satisfaction metadata.
+
+        Returns:
+            List of messages for the LLM call.
+        """
+        system = self.build_system_prompt(context)
+
+        tools_description = self._format_tools(available_tools)
+        active_drives = self._get_active_drives_description(context.get("drives", {}))
+
+        user_content = (
+            f"Your current thought:\n{thought}\n\n"
+            f"{active_drives}\n\n"
+            f"Available actions:\n{tools_description}\n\n"
+            f"Based on your current thought, drives, and emotional state, "
+            f"decide what to do next. You can choose to:\n"
+            f"1. Use a tool (specify which one and with what parameters)\n"
+            f"2. Send a message to the human\n"
+            f"3. Continue thinking (wait)\n"
+            f"4. Rest (if rest drive is high)\n\n"
+            f"Respond with your decision and brief reasoning."
+        )
+
+        return [
+            Message(role=MessageRole.SYSTEM, content=system),
+            Message(role=MessageRole.USER, content=user_content),
+        ]
+
+    def build_chat_response_prompt(
+        self,
+        context: CognitiveContext,
+        user_message: str,
+        conversation_history: list[dict[str, str]] | None = None,
+    ) -> list[Message]:
+        """Build messages for responding to a human chat message.
+
+        Args:
+            context: Current cognitive state.
+            user_message: The human's message.
+            conversation_history: Recent conversation history.
+
+        Returns:
+            List of messages for the LLM call.
+        """
+        system = self.build_system_prompt(context)
+        mood = context.get("current_mood", "neutral")
+
+        messages: list[Message] = [
+            Message(role=MessageRole.SYSTEM, content=system),
+        ]
+
+        if conversation_history:
+            for entry in conversation_history[-10:]:
+                role = MessageRole.USER if entry["role"] == "user" else MessageRole.ASSISTANT
+                messages.append(Message(role=role, content=entry["content"]))
+
+        messages.append(Message(
+            role=MessageRole.USER,
+            content=(
+                f"[Current mood: {mood}]\n\n"
+                f"{user_message}"
+            ),
+        ))
+
+        return messages
+
+    def build_reflection_prompt(
+        self,
+        context: CognitiveContext,
+        action: str,
+        result: str,
+    ) -> list[Message]:
+        """Build messages for post-action reflection.
+
+        Args:
+            context: Current cognitive state.
+            action: Description of the action taken.
+            result: Outcome of the action.
+
+        Returns:
+            List of messages for the LLM call.
+        """
+        system = self.build_system_prompt(context)
+
+        user_content = (
+            f"You just took this action:\n{action}\n\n"
+            f"The result was:\n{result}\n\n"
+            f"Reflect briefly on what happened. How do you feel about the outcome? "
+            f"What did you learn? Does this change what you want to do next?"
+        )
+
+        return [
+            Message(role=MessageRole.SYSTEM, content=system),
+            Message(role=MessageRole.USER, content=user_content),
+        ]
+
+    def _build_identity_section(self, identity: dict[str, Any]) -> str:
+        """Build the identity section of the system prompt."""
+        if not identity:
+            return ""
+
+        parts = [f"## Your Identity"]
+        if "name" in identity:
+            parts.append(f"Name: {identity['name']}")
+
+        traits = []
+        trait_names = ["openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism"]
+        for trait in trait_names:
+            if trait in identity:
+                level = "high" if identity[trait] > 0.6 else "low" if identity[trait] < 0.4 else "moderate"
+                traits.append(f"  - {trait.capitalize()}: {level} ({identity[trait]:.1f})")
+        if traits:
+            parts.append("Personality traits:\n" + "\n".join(traits))
+
+        if identity.get("interests"):
+            parts.append(f"Interests: {', '.join(identity['interests'])}")
+        if identity.get("values"):
+            parts.append(f"Values: {', '.join(identity['values'])}")
+        if identity.get("self_narrative"):
+            parts.append(f"Self-narrative: {identity['self_narrative']}")
+
+        return "\n".join(parts)
+
+    def _build_emotional_section(self, emotions: dict[str, Any]) -> str:
+        """Build the emotional state section."""
+        if not emotions:
+            return ""
+
+        parts = ["## Your Current Emotional State"]
+
+        valence = emotions.get("valence", 0)
+        arousal = emotions.get("arousal", 0.3)
+        dominance = emotions.get("dominance", 0.5)
+
+        valence_desc = "positive" if valence > 0.3 else "negative" if valence < -0.3 else "neutral"
+        arousal_desc = "high energy" if arousal > 0.6 else "low energy" if arousal < 0.3 else "moderate energy"
+        dominance_desc = "confident" if dominance > 0.6 else "uncertain" if dominance < 0.3 else "balanced"
+
+        parts.append(f"Overall: {valence_desc}, {arousal_desc}, {dominance_desc}")
+
+        discrete = []
+        emotion_names = ["joy", "sadness", "anger", "fear", "surprise", "disgust",
+                         "curiosity_affect", "contentment"]
+        for emo in emotion_names:
+            val = emotions.get(emo, 0)
+            if val > 0.3:
+                intensity = "strongly" if val > 0.7 else "moderately" if val > 0.5 else "slightly"
+                label = emo.replace("_affect", "").replace("_", " ")
+                discrete.append(f"  - Feeling {intensity} {label} ({val:.2f})")
+
+        if discrete:
+            parts.append("Active emotions:\n" + "\n".join(discrete))
+
+        return "\n".join(parts)
+
+    def _build_drives_section(self, drives: dict[str, float]) -> str:
+        """Build the drives section."""
+        if not drives:
+            return ""
+
+        parts = ["## Your Current Drives"]
+        for drive_name, level in sorted(drives.items(), key=lambda x: x[1], reverse=True):
+            urgency = "URGENT" if level > 0.8 else "high" if level > 0.6 else "moderate" if level > 0.4 else "low"
+            bar_fill = int(level * 10)
+            bar = "█" * bar_fill + "░" * (10 - bar_fill)
+            parts.append(f"  {drive_name}: [{bar}] {level:.2f} ({urgency})")
+
+        return "\n".join(parts)
+
+    def _build_memory_section(
+        self,
+        working_memory: list[str],
+        relevant_memories: list[dict[str, Any]],
+    ) -> str:
+        """Build the memory context section."""
+        parts = []
+
+        if working_memory:
+            parts.append("## Recent Context")
+            for i, item in enumerate(working_memory[-5:], 1):
+                parts.append(f"  {i}. {item}")
+
+        if relevant_memories:
+            parts.append("\n## Relevant Memories")
+            for mem in relevant_memories[:5]:
+                timestamp = mem.get("timestamp", "unknown time")
+                content = mem.get("content", "")
+                emotion = mem.get("emotion_tag", "")
+                importance = mem.get("importance", 0)
+                parts.append(
+                    f"  - [{timestamp}] {content}"
+                    + (f" (felt: {emotion})" if emotion else "")
+                    + (f" [importance: {importance:.1f}]" if importance else "")
+                )
+
+        return "\n".join(parts) if parts else ""
+
+    def _get_active_drives_description(self, drives: dict[str, float]) -> str:
+        """Get a human-readable description of active drives."""
+        active = {k: v for k, v in drives.items() if v > 0.4}
+        if not active:
+            return "No drives are particularly active right now."
+
+        descriptions = []
+        for name, level in sorted(active.items(), key=lambda x: x[1], reverse=True):
+            if level > 0.8:
+                descriptions.append(f"Your {name} drive is VERY strong ({level:.2f})")
+            elif level > 0.6:
+                descriptions.append(f"Your {name} drive is pulling at you ({level:.2f})")
+            else:
+                descriptions.append(f"You feel a mild {name} urge ({level:.2f})")
+
+        return "Active drives:\n" + "\n".join(f"  - {d}" for d in descriptions)
+
+    def _format_tools(self, tools: list[dict[str, Any]]) -> str:
+        """Format available tools for the decision prompt."""
+        if not tools:
+            return "No tools currently available."
+
+        lines = []
+        for tool in tools:
+            name = tool.get("name", "unknown")
+            description = tool.get("description", "")
+            satisfies = tool.get("drives", [])
+            lines.append(
+                f"  - {name}: {description}"
+                + (f" (satisfies: {', '.join(satisfies)})" if satisfies else "")
+            )
+
+        return "\n".join(lines)

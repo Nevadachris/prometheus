@@ -1,0 +1,183 @@
+"""Configuration management with YAML loading and environment variable interpolation."""
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+def _interpolate_env_vars(value: Any) -> Any:
+    """Recursively interpolate ${ENV_VAR} patterns in config values."""
+    if isinstance(value, str):
+        pattern = re.compile(r"\$\{([^}]+)\}")
+        def replacer(match: re.Match) -> str:
+            env_var = match.group(1)
+            env_value = os.environ.get(env_var)
+            if env_value is None:
+                raise ValueError(
+                    f"Environment variable '{env_var}' is not set. "
+                    f"Set it or remove the reference from config.yaml."
+                )
+            return env_value
+        return pattern.sub(replacer, value)
+    elif isinstance(value, dict):
+        return {k: _interpolate_env_vars(v) for k, v in value.items()}
+    elif isinstance(value, list):
+        return [_interpolate_env_vars(item) for item in value]
+    return value
+
+
+class LLMConfig(BaseModel):
+    """LLM provider configuration."""
+
+    provider: str = "anthropic"
+    model: str = "claude-sonnet-4-20250514"
+    api_key: str = ""
+    base_url: str | None = None
+    temperature: float = 0.8
+    max_tokens: int = 4096
+    timeout: float = 30.0
+
+
+class DriveConfig(BaseModel):
+    """Configuration for a single drive."""
+
+    initial_value: float = 0.0
+    decay_rate: float = 0.01
+    threshold: float = 0.7
+    satisfaction_rate: float = 0.3
+    weight: float = 1.0
+
+
+class DrivesConfig(BaseModel):
+    """Configuration for all drives."""
+
+    curiosity: DriveConfig = DriveConfig(
+        initial_value=0.3, decay_rate=0.02, threshold=0.7,
+        satisfaction_rate=0.3, weight=1.0,
+    )
+    social: DriveConfig = DriveConfig(
+        initial_value=0.2, decay_rate=0.01, threshold=0.6,
+        satisfaction_rate=0.25, weight=0.9,
+    )
+    competence: DriveConfig = DriveConfig(
+        initial_value=0.1, decay_rate=0.008, threshold=0.5,
+        satisfaction_rate=0.2, weight=0.8,
+    )
+    autonomy: DriveConfig = DriveConfig(
+        initial_value=0.1, decay_rate=0.005, threshold=0.6,
+        satisfaction_rate=0.2, weight=0.7,
+    )
+    novelty: DriveConfig = DriveConfig(
+        initial_value=0.4, decay_rate=0.025, threshold=0.65,
+        satisfaction_rate=0.35, weight=0.9,
+    )
+    rest: DriveConfig = DriveConfig(
+        initial_value=0.0, decay_rate=0.003, threshold=0.8,
+        satisfaction_rate=0.4, weight=0.6,
+    )
+    expression: DriveConfig = DriveConfig(
+        initial_value=0.2, decay_rate=0.015, threshold=0.6,
+        satisfaction_rate=0.25, weight=0.8,
+    )
+
+
+class EmotionConfig(BaseModel):
+    """Emotion system configuration."""
+
+    baseline_valence: float = 0.1
+    baseline_arousal: float = 0.3
+    baseline_dominance: float = 0.5
+    decay_rate: float = 0.05
+    stability_growth_rate: float = 0.01
+    momentum_decay: float = 0.1
+
+
+class MemoryConfig(BaseModel):
+    """Memory system configuration."""
+
+    working_memory_capacity: int = 10
+    episodic_db_path: str = "data/chroma"
+    semantic_db_path: str = "data/semantic.db"
+    consolidation_interval: float = 300.0
+    forgetting_curve_rate: float = 0.01
+    importance_threshold: float = 0.3
+
+
+class ConsciousnessConfig(BaseModel):
+    """Consciousness loop configuration."""
+
+    base_tick_rate: float = 5.0
+    min_tick_rate: float = 1.0
+    max_tick_rate: float = 30.0
+    llm_call_threshold: float = 0.5
+
+
+class IdentityConfig(BaseModel):
+    """Identity configuration."""
+
+    name: str = "Prometheus"
+    openness: float = 0.8
+    conscientiousness: float = 0.5
+    extraversion: float = 0.6
+    agreeableness: float = 0.7
+    neuroticism: float = 0.3
+
+
+class ServerConfig(BaseModel):
+    """API server configuration."""
+
+    host: str = "0.0.0.0"
+    port: int = 8000
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+
+
+class LoggingConfig(BaseModel):
+    """Logging configuration."""
+
+    level: str = "INFO"
+    event_log_path: str = "logs/events.jsonl"
+    structured: bool = True
+
+
+class PrometheusConfig(BaseModel):
+    """Root configuration for Prometheus."""
+
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    drives: DrivesConfig = Field(default_factory=DrivesConfig)
+    emotions: EmotionConfig = Field(default_factory=EmotionConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    consciousness: ConsciousnessConfig = Field(default_factory=ConsciousnessConfig)
+    identity: IdentityConfig = Field(default_factory=IdentityConfig)
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+
+
+def load_config(config_path: str | Path = "config.yaml") -> PrometheusConfig:
+    """Load configuration from a YAML file with environment variable interpolation.
+
+    Args:
+        config_path: Path to the YAML config file.
+
+    Returns:
+        Validated PrometheusConfig instance.
+
+    Raises:
+        FileNotFoundError: If config file doesn't exist.
+        ValueError: If referenced environment variables are not set.
+    """
+    config_path = Path(config_path)
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"Config file not found: {config_path}. "
+            f"Copy config.example.yaml to config.yaml and configure it."
+        )
+
+    with open(config_path) as f:
+        raw_config = yaml.safe_load(f) or {}
+
+    interpolated = _interpolate_env_vars(raw_config)
+    return PrometheusConfig(**interpolated)

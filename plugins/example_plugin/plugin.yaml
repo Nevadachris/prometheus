@@ -1,0 +1,11 @@
+name: example_plugin
+version: "0.1.0"
+description: An example Prometheus tool plugin
+author: Prometheus Community
+
+tools:
+  - name: example_tool
+    description: An example tool that demonstrates the plugin system
+    drives:
+      - curiosity
+    entry_point: example_plugin:ExampleTool
