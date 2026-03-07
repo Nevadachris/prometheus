@@ -1,0 +1,654 @@
+"""The consciousness loop — the heartbeat of Prometheus.
+
+A continuous asynchronous loop that runs independently of user interaction.
+Each tick: Perceive -> Appraise -> Remember -> Think -> Decide -> Act -> Reflect -> Broadcast.
+
+The tick rate is adaptive: faster when aroused, slower when resting.
+Not every tick calls the LLM — most ticks are pure Python math (drive updates,
+emotion decay, state broadcasting). The LLM only fires when a drive crosses
+its action threshold and the entity needs to think.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from prometheus.config import PrometheusConfig, ConsciousnessConfig
+from prometheus.core.drives import DriveSystem
+from prometheus.core.emotions import EmotionSystem, EmotionalAppraisal
+from prometheus.core.identity import Identity
+from prometheus.core.thought import ThoughtGenerator, Thought
+from prometheus.core.decision import DecisionEngine, Decision, ActionType
+from prometheus.memory.working import WorkingMemory
+from prometheus.memory.episodic import EpisodicMemory, Episode
+from prometheus.memory.semantic import SemanticMemory
+from prometheus.memory.procedural import ProceduralMemory
+from prometheus.memory.consolidation import ConsolidationEngine
+from prometheus.memory.dreaming import DreamingEngine
+from prometheus.tools.registry import ToolRegistry
+from prometheus.events.bus import EventBus
+from prometheus.events.logger import EventLogger
+from prometheus.llm.base import LLMProvider
+from prometheus.llm.prompt_builder import PromptBuilder, CognitiveContext
+
+logger = logging.getLogger(__name__)
+
+
+class Perception(BaseModel):
+    """Gathered perceptions for the current tick."""
+
+    new_messages: list[dict[str, str]] = Field(default_factory=list)
+    pending_tool_results: list[dict[str, Any]] = Field(default_factory=list)
+    drive_crossings: list[str] = Field(default_factory=list)
+    time_elapsed: float = 0.0
+    summary: str = ""
+    trigger: str = ""
+
+
+class ConsciousnessState(BaseModel):
+    """Full cognitive state snapshot for broadcasting."""
+
+    tick_number: int = 0
+    timestamp: float = Field(default_factory=time.time)
+    is_running: bool = False
+    tick_rate: float = 5.0
+    drives: dict[str, float] = Field(default_factory=dict)
+    emotions: dict[str, float] = Field(default_factory=dict)
+    mood: str = "neutral"
+    current_thought: str | None = None
+    last_action: str | None = None
+    last_action_result: str | None = None
+    active_drives: list[str] = Field(default_factory=list)
+    dominant_drive: str | None = None
+    identity: dict[str, Any] = Field(default_factory=dict)
+    working_memory: list[str] = Field(default_factory=list)
+
+
+class ConsciousnessLoop:
+    """The main cognitive cycle. Runs autonomously every N seconds.
+
+    This is what makes the entity autonomous. The loop:
+    1. PERCEIVE — Gather current state
+    2. APPRAISE — Emotional reaction to perceptions
+    3. REMEMBER — Retrieve relevant memories
+    4. THINK — Generate internal monologue (LLM, only when needed)
+    5. DECIDE — Choose action based on thought
+    6. ACT — Execute decision
+    7. REFLECT — Update internal state based on outcome
+    8. BROADCAST — Send state update to UI
+    9. LOG — Structured event logging
+    """
+
+    def __init__(
+        self,
+        config: PrometheusConfig,
+        llm: LLMProvider,
+        event_bus: EventBus,
+        event_logger: EventLogger,
+        drive_system: DriveSystem | None = None,
+        emotion_system: EmotionSystem | None = None,
+        identity: Identity | None = None,
+        working_memory: WorkingMemory | None = None,
+        episodic_memory: EpisodicMemory | None = None,
+        semantic_memory: SemanticMemory | None = None,
+        procedural_memory: ProceduralMemory | None = None,
+        tool_registry: ToolRegistry | None = None,
+    ) -> None:
+        self._config = config
+        self._consciousness_config = config.consciousness
+
+        # Core systems
+        self._drives = drive_system or DriveSystem(config.drives)
+        self._emotions = emotion_system or EmotionSystem(config.emotions)
+        self._identity = identity or Identity(config.identity)
+
+        # Memory systems
+        self._working_memory = working_memory or WorkingMemory(
+            capacity=config.memory.working_memory_capacity,
+        )
+        self._episodic = episodic_memory or EpisodicMemory(
+            db_path=config.memory.episodic_db_path,
+        )
+        self._semantic = semantic_memory or SemanticMemory(
+            db_path=config.memory.semantic_db_path,
+        )
+        self._procedural = procedural_memory or ProceduralMemory()
+        self._consolidation = ConsolidationEngine(
+            episodic=self._episodic,
+            forgetting_rate=config.memory.forgetting_curve_rate,
+            importance_threshold=config.memory.importance_threshold,
+            consolidation_interval=config.memory.consolidation_interval,
+        )
+        self._dreaming = DreamingEngine(
+            episodic=self._episodic,
+            semantic=self._semantic,
+        )
+
+        # LLM and prompt building
+        self._llm = llm
+        self._prompt_builder = PromptBuilder()
+        self._thought_generator = ThoughtGenerator(llm, self._prompt_builder)
+        self._decision_engine = DecisionEngine(llm, self._prompt_builder)
+
+        # Tool system
+        self._tools = tool_registry or ToolRegistry()
+
+        # Event system
+        self._event_bus = event_bus
+        self._event_logger = event_logger
+
+        # Loop state
+        self._tick_number: int = 0
+        self._is_running: bool = False
+        self._task: asyncio.Task | None = None
+        self._last_tick_time: float = time.time()
+        self._current_thought: Thought | None = None
+        self._last_decision: Decision | None = None
+        self._last_action_result: str | None = None
+
+        # Message queue (from external chat)
+        self._message_queue: asyncio.Queue[dict[str, str]] = asyncio.Queue()
+        # Tool result queue (from previous tick actions)
+        self._pending_results: list[dict[str, Any]] = []
+
+    # ── Lifecycle ─────────────────────────────────────────────────────────
+
+    async def start(self) -> None:
+        """Start the consciousness loop."""
+        if self._is_running:
+            return
+        self._is_running = True
+        self._last_tick_time = time.time()
+        self._task = asyncio.create_task(self._run())
+        logger.info(f"Consciousness loop started for {self._identity.name}")
+        await self._event_bus.emit("consciousness.started", {
+            "entity": self._identity.name,
+        })
+
+    async def stop(self) -> None:
+        """Stop the consciousness loop."""
+        self._is_running = False
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        logger.info("Consciousness loop stopped")
+        await self._event_bus.emit("consciousness.stopped", {})
+
+    @property
+    def is_running(self) -> bool:
+        """Whether the loop is currently running."""
+        return self._is_running
+
+    async def enqueue_message(self, role: str, content: str) -> None:
+        """Add a message to the incoming queue.
+
+        Args:
+            role: Message role (e.g., "user").
+            content: Message content.
+        """
+        await self._message_queue.put({"role": role, "content": content})
+
+    # ── Main Loop ─────────────────────────────────────────────────────────
+
+    async def _run(self) -> None:
+        """Main loop — runs until stopped."""
+        while self._is_running:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("Error in consciousness loop tick")
+
+            tick_rate = self._calculate_tick_rate()
+            await asyncio.sleep(tick_rate)
+
+    async def tick(self) -> ConsciousnessState:
+        """Execute one full consciousness cycle.
+
+        Returns:
+            The full cognitive state after the tick.
+        """
+        self._tick_number += 1
+        now = time.time()
+        dt = now - self._last_tick_time
+        self._last_tick_time = now
+
+        state_before = self.get_state().model_dump()
+
+        # 1. PERCEIVE
+        perceptions = await self._perceive(dt)
+
+        # 2. APPRAISE
+        self._appraise(perceptions)
+
+        # 3. REMEMBER
+        relevant_memories = await self._remember(perceptions)
+
+        # 4. THINK (only if drives are active or messages arrived)
+        thought = None
+        needs_thinking = (
+            self._drives.any_drive_active()
+            or perceptions.new_messages
+            or perceptions.pending_tool_results
+        )
+
+        if needs_thinking:
+            thought = await self._think(perceptions, relevant_memories)
+            self._current_thought = thought
+            self._working_memory.add(
+                thought.content[:200],
+                item_type="thought",
+                importance=0.6,
+            )
+
+        # 5. DECIDE
+        decision = None
+        if thought:
+            decision = await self._decide(thought)
+            self._last_decision = decision
+
+        # 6. ACT
+        action_result = None
+        if decision and decision.action_type != ActionType.WAIT:
+            action_result = await self._act(decision)
+            self._last_action_result = action_result
+
+        # 7. REFLECT
+        if decision and action_result:
+            await self._reflect(decision, action_result)
+
+        # 8. BROADCAST
+        state = self.get_state()
+        await self._broadcast(state)
+
+        # 9. LOG
+        await self._log(state_before, perceptions, thought, decision, action_result)
+
+        # Periodic maintenance
+        if self._consolidation.should_consolidate():
+            emotions_dict = self._emotions.get_dict()
+            await self._consolidation.consolidate(
+                self._working_memory, emotions_dict,
+            )
+
+        # Dreaming during rest
+        if (self._drives.get_drive("rest").value > 0.7
+                and not self._dreaming.is_dreaming):
+            dream = await self._dreaming.begin_dream_cycle()
+            if dream:
+                self._working_memory.add(
+                    f"[Dream] {dream.content[:150]}",
+                    item_type="thought",
+                    importance=0.4,
+                )
+                await self._event_bus.emit("consciousness.dream", {
+                    "content": dream.content,
+                    "themes": dream.themes,
+                })
+
+        return state
+
+    # ── Perceive ──────────────────────────────────────────────────────────
+
+    async def _perceive(self, dt: float) -> Perception:
+        """Gather current perceptions."""
+        # Advance drives
+        crossings = self._drives.tick(dt)
+
+        # Emit threshold crossing events
+        for drive_name in crossings:
+            drive = self._drives.get_drive(drive_name)
+            await self._event_bus.emit("drive.threshold_crossed", {
+                "drive": drive_name,
+                "value": drive.value,
+                "threshold": drive.threshold,
+            })
+            await self._event_logger.log_drive_event(
+                drive_name=drive_name,
+                event_subtype="threshold_crossed",
+                value=drive.value,
+                threshold=drive.threshold,
+            )
+
+        # Advance emotions
+        self._emotions.tick(dt)
+
+        # Collect new messages
+        new_messages = []
+        while not self._message_queue.empty():
+            try:
+                msg = self._message_queue.get_nowait()
+                new_messages.append(msg)
+            except asyncio.QueueEmpty:
+                break
+
+        # Collect pending results
+        pending_results = list(self._pending_results)
+        self._pending_results.clear()
+
+        # Build summary
+        parts = []
+        if new_messages:
+            for msg in new_messages:
+                parts.append(f"New message from {msg['role']}: {msg['content'][:100]}")
+        if crossings:
+            parts.append(f"Drives crossing threshold: {', '.join(crossings)}")
+        if pending_results:
+            parts.append(f"Received {len(pending_results)} tool results")
+
+        active = self._drives.get_active_drives()
+        if active:
+            drive_summary = ", ".join(f"{d.name}={d.value:.2f}" for d in active[:3])
+            parts.append(f"Active drives: {drive_summary}")
+
+        if not parts:
+            parts.append("Nothing notable happening right now")
+
+        summary = ". ".join(parts)
+        trigger = "message" if new_messages else ("drive" if crossings else "idle")
+
+        return Perception(
+            new_messages=new_messages,
+            pending_tool_results=pending_results,
+            drive_crossings=crossings,
+            time_elapsed=dt,
+            summary=summary,
+            trigger=trigger,
+        )
+
+    # ── Appraise ──────────────────────────────────────────────────────────
+
+    def _appraise(self, perceptions: Perception) -> None:
+        """Emotional reaction to perceptions."""
+        if perceptions.new_messages:
+            appraisal = self._emotions.create_appraisal_from_event(
+                "social_positive", intensity=0.5,
+            )
+            self._emotions.appraise(appraisal)
+
+        if perceptions.drive_crossings:
+            # Mild arousal from drive pressure
+            appraisal = EmotionalAppraisal(arousal_shift=0.1)
+            self._emotions.appraise(appraisal)
+
+        if not perceptions.new_messages and not perceptions.drive_crossings:
+            # Slight boredom during idle
+            if self._drives.get_drive("novelty").value > 0.5:
+                appraisal = self._emotions.create_appraisal_from_event(
+                    "boredom", intensity=0.3,
+                )
+                self._emotions.appraise(appraisal)
+
+    # ── Remember ──────────────────────────────────────────────────────────
+
+    async def _remember(self, perceptions: Perception) -> list[dict[str, Any]]:
+        """Retrieve relevant memories based on current perceptions."""
+        if not perceptions.summary or perceptions.summary == "Nothing notable happening right now":
+            return []
+
+        try:
+            emotional_filter = self._emotions.get_dict()
+            memories = await self._episodic.retrieve(
+                query=perceptions.summary,
+                emotional_filter=emotional_filter,
+                limit=5,
+            )
+            return memories
+        except Exception:
+            logger.debug("Memory retrieval failed, continuing without memories")
+            return []
+
+    # ── Think ─────────────────────────────────────────────────────────────
+
+    async def _think(
+        self,
+        perceptions: Perception,
+        memories: list[dict[str, Any]],
+    ) -> Thought:
+        """Generate internal monologue."""
+        context = self._build_cognitive_context(memories)
+
+        # If there are messages, generate a response-oriented thought
+        if perceptions.new_messages:
+            msg = perceptions.new_messages[0]
+            thought = await self._thought_generator.generate_chat_response(
+                context,
+                msg["content"],
+            )
+            return thought
+
+        # Otherwise, generate a general thought
+        triggered_by = ""
+        dominant = self._drives.get_dominant_drive()
+        if dominant:
+            triggered_by = f"{dominant.name} drive ({dominant.value:.2f})"
+
+        thought = await self._thought_generator.generate_thought(
+            context,
+            perceptions.summary,
+            triggered_by=triggered_by,
+        )
+        return thought
+
+    # ── Decide ────────────────────────────────────────────────────────────
+
+    async def _decide(self, thought: Thought) -> Decision:
+        """Choose an action based on current thought and state."""
+        context = self._build_cognitive_context([])
+        available_tools = self._tools.list()
+        active_drives = [
+            {"name": d.name, "value": d.value, "urgency": d.urgency}
+            for d in self._drives.get_active_drives()
+        ]
+
+        # For chat responses, decide to message directly
+        if thought.thought_type == "social" and thought.triggered_by.startswith("message from"):
+            return Decision(
+                action_type=ActionType.MESSAGE,
+                message=thought.content,
+                reasoning="Responding to user message",
+                drives_addressed=["social"],
+                confidence=0.9,
+            )
+
+        # If no drives are strongly active, use heuristic (no LLM call)
+        if not self._drives.any_drive_active():
+            return self._decision_engine.decide_without_llm(
+                self._drives.get_state(),
+                available_tools,
+                self._emotions.get_dict(),
+            )
+
+        # Full LLM-based decision
+        decision = await self._decision_engine.decide(
+            context,
+            thought.content,
+            available_tools,
+            active_drives,
+        )
+        return decision
+
+    # ── Act ───────────────────────────────────────────────────────────────
+
+    async def _act(self, decision: Decision) -> str:
+        """Execute the decided action."""
+        if decision.action_type == ActionType.TOOL_USE and decision.tool_name:
+            result = await self._tools.execute(
+                decision.tool_name, **decision.tool_args,
+            )
+
+            # Satisfy drives associated with the tool
+            self._drives.satisfy_action(decision.tool_name)
+
+            action_desc = f"Used {decision.tool_name}"
+            outcome = result.output if result.success else f"Error: {result.error}"
+
+            await self._event_bus.emit("consciousness.action", {
+                "tool": decision.tool_name,
+                "success": result.success,
+                "output": outcome[:200],
+            })
+
+            self._working_memory.add(
+                f"[Action] {action_desc}: {outcome[:100]}",
+                item_type="action",
+                importance=0.7 if result.success else 0.5,
+            )
+
+            return outcome
+
+        elif decision.action_type == ActionType.MESSAGE and decision.message:
+            await self._event_bus.emit("consciousness.message", {
+                "content": decision.message,
+            })
+
+            # Satisfy social and expression drives
+            self._drives.satisfy_action("message")
+
+            self._working_memory.add(
+                f"[Message] {decision.message[:100]}",
+                item_type="message",
+                importance=0.6,
+            )
+
+            return f"Sent message: {decision.message[:100]}"
+
+        elif decision.action_type == ActionType.REST:
+            self._drives.satisfy_action("rest")
+            self._working_memory.add(
+                "[Rest] Entering rest mode",
+                item_type="event",
+                importance=0.3,
+            )
+            return "Entered rest mode"
+
+        return "Waiting"
+
+    # ── Reflect ───────────────────────────────────────────────────────────
+
+    async def _reflect(self, decision: Decision, result: str) -> None:
+        """Update internal state based on action outcome."""
+        # Store as episodic memory
+        episode = Episode(
+            content=f"I decided to {decision.action_type}: {decision.reasoning}. Result: {result[:200]}",
+            emotion_tag=self._emotions.get_state().get_mood_summary().split(",")[0],
+            emotional_valence=self._emotions.get_state().valence,
+            emotional_arousal=self._emotions.get_state().arousal,
+            importance=0.6 if decision.confidence > 0.5 else 0.4,
+            source=decision.action_type,
+        )
+        await self._episodic.store(episode)
+
+        # Emotional appraisal of outcome
+        if "error" in result.lower() or "failed" in result.lower():
+            appraisal = self._emotions.create_appraisal_from_event("failure", intensity=0.4)
+            self._emotions.appraise(appraisal)
+            # Frustrate the drives that weren't satisfied
+            for drive_name in decision.drives_addressed:
+                if drive_name in self._drives.drives:
+                    self._drives.get_drive(drive_name).frustrate(0.05)
+        else:
+            appraisal = self._emotions.create_appraisal_from_event("success", intensity=0.3)
+            self._emotions.appraise(appraisal)
+
+    # ── Broadcast ─────────────────────────────────────────────────────────
+
+    async def _broadcast(self, state: ConsciousnessState) -> None:
+        """Send state update to the event bus."""
+        await self._event_bus.emit("tick", state.model_dump())
+
+    # ── Log ───────────────────────────────────────────────────────────────
+
+    async def _log(
+        self,
+        state_before: dict[str, Any],
+        perceptions: Perception,
+        thought: Thought | None,
+        decision: Decision | None,
+        result: str | None,
+    ) -> None:
+        """Log the tick for ML training data."""
+        await self._event_logger.log_tick(
+            tick_number=self._tick_number,
+            state=self.get_state().model_dump(),
+            thought=thought.content if thought else None,
+            action=decision.action_type if decision else None,
+            result=result,
+        )
+
+    # ── Helpers ───────────────────────────────────────────────────────────
+
+    def _build_cognitive_context(
+        self, memories: list[dict[str, Any]],
+    ) -> CognitiveContext:
+        """Build the cognitive context for LLM prompt injection."""
+        return CognitiveContext(
+            identity=self._identity.get_self_model(),
+            emotions=self._emotions.get_dict(),
+            drives=self._drives.get_state(),
+            working_memory=self._working_memory.get_context_strings(5),
+            relevant_memories=memories,
+            current_mood=self._emotions.get_mood_summary(),
+        )
+
+    def _calculate_tick_rate(self) -> float:
+        """Calculate adaptive tick rate based on arousal and drive state.
+
+        High arousal / active drives -> faster ticking (more "awake")
+        Low arousal / rest drive high -> slower ticking (contemplative/dreaming)
+        Human interaction -> faster ticking (responsive)
+        """
+        cfg = self._consciousness_config
+        arousal = self._emotions.get_state().arousal
+        drive_arousal = self._drives.overall_arousal()
+        rest_level = self._drives.get_drive("rest").value
+        has_messages = not self._message_queue.empty()
+
+        # Immediate response if messages pending
+        if has_messages:
+            return cfg.min_tick_rate
+
+        # Blend arousal sources
+        combined_arousal = (arousal * 0.5 + drive_arousal * 0.5)
+
+        # Interpolate between min and max tick rate
+        # High arousal -> min tick rate (fast), low arousal -> max tick rate (slow)
+        tick_rate = cfg.max_tick_rate - combined_arousal * (cfg.max_tick_rate - cfg.min_tick_rate)
+
+        # Rest drive pushes toward slower ticking
+        if rest_level > 0.6:
+            tick_rate = tick_rate * (1.0 + rest_level * 0.5)
+
+        return max(cfg.min_tick_rate, min(cfg.max_tick_rate, tick_rate))
+
+    def get_state(self) -> ConsciousnessState:
+        """Get the full cognitive state snapshot."""
+        active_drives = self._drives.get_active_drives()
+        dominant = self._drives.get_dominant_drive()
+
+        return ConsciousnessState(
+            tick_number=self._tick_number,
+            timestamp=time.time(),
+            is_running=self._is_running,
+            tick_rate=self._calculate_tick_rate(),
+            drives=self._drives.get_state(),
+            emotions=self._emotions.get_dict(),
+            mood=self._emotions.get_mood_summary(),
+            current_thought=self._current_thought.content if self._current_thought else None,
+            last_action=self._last_decision.action_type if self._last_decision else None,
+            last_action_result=self._last_action_result,
+            active_drives=[d.name for d in active_drives],
+            dominant_drive=dominant.name if dominant else None,
+            identity=self._identity.get_self_model(),
+            working_memory=self._working_memory.get_context_strings(5),
+        )
