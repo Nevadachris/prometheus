@@ -256,6 +256,9 @@ class ConsciousnessLoop:
                 item_type="thought",
                 importance=0.6,
             )
+            # Thinking partially satisfies curiosity (30% of normal satisfaction)
+            curiosity = self._drives.get_drive("curiosity")
+            self._drives.satisfy_action("thinking", amount=curiosity.satisfaction_rate * 0.3)
 
         # 5. DECIDE
         decision = None
