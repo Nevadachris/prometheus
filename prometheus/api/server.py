@@ -26,10 +26,12 @@ from prometheus.memory.semantic import SemanticMemory
 from prometheus.memory.procedural import ProceduralMemory
 from prometheus.tools.registry import ToolRegistry
 from prometheus.tools.web_search import WebSearchTool
+from prometheus.tools.web_fetch import WebFetchTool
 from prometheus.tools.file_system import FileReadTool, FileWriteTool
 from prometheus.tools.code_executor import CodeExecutorTool
 from prometheus.tools.journal import JournalTool
 from prometheus.tools.api_caller import APICallerTool
+from prometheus.tools.shell import ShellTool
 from prometheus.events.bus import EventBus
 from prometheus.events.logger import EventLogger
 from prometheus.llm import create_provider
@@ -100,12 +102,31 @@ class PrometheusApp:
 
         # Tool registry
         tool_registry = ToolRegistry()
-        tool_registry.register(WebSearchTool())
+        tool_registry.register(WebSearchTool(
+            brave_api_key=config.search.brave_api_key,
+            max_results=config.search.max_results,
+            country=config.search.country,
+            search_lang=config.search.search_lang,
+        ))
+        tool_registry.register(WebFetchTool(
+            max_chars=config.search.fetch_max_chars,
+        ))
         tool_registry.register(FileReadTool())
         tool_registry.register(FileWriteTool())
         tool_registry.register(CodeExecutorTool())
         tool_registry.register(JournalTool())
         tool_registry.register(APICallerTool())
+
+        # Conditionally register shell tool if VM access is enabled
+        if config.vm.enabled:
+            tool_registry.register(ShellTool(
+                ssh_host=config.vm.ssh_host,
+                ssh_user=config.vm.ssh_user,
+                ssh_key_path=config.vm.ssh_key_path,
+                ssh_port=config.vm.ssh_port,
+                timeout=config.vm.timeout,
+                max_output_chars=config.vm.max_output_chars,
+            ))
 
         # Consciousness loop
         self.consciousness = ConsciousnessLoop(

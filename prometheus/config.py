@@ -10,18 +10,16 @@ from pydantic import BaseModel, Field
 
 
 def _interpolate_env_vars(value: Any) -> Any:
-    """Recursively interpolate ${ENV_VAR} patterns in config values."""
+    """Recursively interpolate ${ENV_VAR} patterns in config values.
+
+    If an env var is not set, replaces with empty string rather than raising,
+    allowing optional config values like API keys to be left unset.
+    """
     if isinstance(value, str):
         pattern = re.compile(r"\$\{([^}]+)\}")
         def replacer(match: re.Match) -> str:
             env_var = match.group(1)
-            env_value = os.environ.get(env_var)
-            if env_value is None:
-                raise ValueError(
-                    f"Environment variable '{env_var}' is not set. "
-                    f"Set it or remove the reference from config.yaml."
-                )
-            return env_value
+            return os.environ.get(env_var, "")
         return pattern.sub(replacer, value)
     elif isinstance(value, dict):
         return {k: _interpolate_env_vars(v) for k, v in value.items()}
@@ -143,6 +141,29 @@ class LoggingConfig(BaseModel):
     structured: bool = True
 
 
+class SearchConfig(BaseModel):
+    """Search provider configuration."""
+
+    provider: str = "brave"
+    brave_api_key: str = ""
+    max_results: int = 5
+    country: str = "us"
+    search_lang: str = "en"
+    fetch_max_chars: int = 4000
+
+
+class VMConfig(BaseModel):
+    """VM/Shell access configuration."""
+
+    enabled: bool = False
+    ssh_host: str = ""
+    ssh_user: str = "prometheus"
+    ssh_key_path: str = "~/.ssh/prometheus_vm_key"
+    ssh_port: int = 22
+    timeout: float = 30.0
+    max_output_chars: int = 8000
+
+
 class PrometheusConfig(BaseModel):
     """Root configuration for Prometheus."""
 
@@ -154,6 +175,8 @@ class PrometheusConfig(BaseModel):
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    search: SearchConfig = Field(default_factory=SearchConfig)
+    vm: VMConfig = Field(default_factory=VMConfig)
 
 
 def load_config(config_path: str | Path = "config.yaml") -> PrometheusConfig:
