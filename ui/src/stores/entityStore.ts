@@ -42,7 +42,7 @@ interface EntityStore {
   setLastTickTime: (t: number) => void;
 }
 
-export const useEntityStore = create<EntityStore>((set, get) => ({
+export const useEntityStore = create<EntityStore>((set, _get) => ({
   // Connection
   connected: false,
   setConnected: (v) => set({ connected: v }),

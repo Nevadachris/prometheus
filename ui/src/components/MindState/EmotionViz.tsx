@@ -7,7 +7,6 @@ interface EmotionVizProps {
   mood: string;
 }
 
-const PAD_KEYS = ['valence', 'arousal', 'dominance'];
 const DISCRETE_KEYS = ['joy', 'sadness', 'anger', 'fear', 'surprise', 'disgust', 'curiosity_affect', 'contentment'];
 
 const EMOTION_COLORS: Record<string, string> = {
