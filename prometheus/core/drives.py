@@ -150,6 +150,8 @@ ACTION_DRIVE_MAP: dict[str, list[str]] = {
     "decide": ["autonomy"],
     "api_call": ["curiosity", "competence"],
     "thinking": ["curiosity"],
+    "web_fetch": ["curiosity", "competence", "novelty"],
+    "shell": ["competence", "autonomy", "novelty", "expression"],
 }
 
 

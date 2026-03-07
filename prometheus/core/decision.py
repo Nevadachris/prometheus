@@ -47,11 +47,13 @@ class Decision(BaseModel):
 # Required parameters for each known tool
 TOOL_REQUIRED_PARAMS: dict[str, list[str]] = {
     "web_search": ["query"],
+    "web_fetch": ["url"],
     "write_file": ["path", "content"],
     "read_file": ["path"],
     "execute_code": ["code"],
     "journal": ["entry"],
     "api_call": ["url"],
+    "shell": ["command"],
 }
 
 # Default parameter generators for tools when required params are missing
