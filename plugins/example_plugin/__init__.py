@@ -1,0 +1,1 @@
+"""Example Prometheus plugin."""

@@ -1,0 +1,150 @@
+"""Structured ML-ready event logging in JSONL format.
+
+Captures every significant cognitive event for future ML training:
+drive threshold crossings, decisions, tool usage, outcomes.
+"""
+
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
+
+
+class CognitiveEvent(BaseModel):
+    """A single logged cognitive event."""
+
+    timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    event_type: str
+    entity_id: str = "default"
+    data: dict[str, Any] = Field(default_factory=dict)
+    state_before: dict[str, Any] | None = None
+    state_after: dict[str, Any] | None = None
+    trigger: str | None = None
+    decision: str | None = None
+    outcome: str | None = None
+
+
+class EventLogger:
+    """Structured JSONL logger for cognitive events.
+
+    Writes to a JSONL file where each line is a complete JSON object.
+    This format is directly consumable by ML training pipelines.
+    """
+
+    def __init__(self, log_path: str = "logs/events.jsonl") -> None:
+        self._log_path = Path(log_path)
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = None
+
+    def _ensure_file(self) -> None:
+        """Ensure the log file is open for writing."""
+        if self._file is None or self._file.closed:
+            self._file = open(self._log_path, "a", encoding="utf-8")
+
+    async def log(
+        self,
+        event_type: str,
+        data: dict[str, Any] | None = None,
+        state_before: dict[str, Any] | None = None,
+        state_after: dict[str, Any] | None = None,
+        trigger: str | None = None,
+        decision: str | None = None,
+        outcome: str | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log a cognitive event.
+
+        Args:
+            event_type: Type of event (e.g., "drive.threshold_crossed", "decision.made").
+            data: Additional event-specific data.
+            state_before: Full cognitive state before the event.
+            state_after: Full cognitive state after the event.
+            trigger: What triggered this event.
+            decision: The decision made (if applicable).
+            outcome: The result of the action (if applicable).
+            entity_id: The entity this event belongs to.
+        """
+        event = CognitiveEvent(
+            event_type=event_type,
+            entity_id=entity_id,
+            data=data or {},
+            state_before=state_before,
+            state_after=state_after,
+            trigger=trigger,
+            decision=decision,
+            outcome=outcome,
+        )
+
+        try:
+            self._ensure_file()
+            line = event.model_dump_json() + "\n"
+            self._file.write(line)
+            self._file.flush()
+        except Exception:
+            logger.exception(f"Failed to write event log: {event_type}")
+
+    async def log_tick(
+        self,
+        tick_number: int,
+        state: dict[str, Any],
+        thought: str | None = None,
+        action: str | None = None,
+        result: str | None = None,
+    ) -> None:
+        """Convenience method for logging a consciousness loop tick.
+
+        Args:
+            tick_number: The tick count.
+            state: Full cognitive state snapshot.
+            thought: Internal monologue for this tick.
+            action: Action taken (if any).
+            result: Result of action (if any).
+        """
+        await self.log(
+            event_type="consciousness.tick",
+            data={
+                "tick_number": tick_number,
+                "thought": thought,
+                "action": action,
+                "result": result,
+            },
+            state_after=state,
+        )
+
+    async def log_drive_event(
+        self,
+        drive_name: str,
+        event_subtype: str,
+        value: float,
+        threshold: float | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log a drive-related event.
+
+        Args:
+            drive_name: Name of the drive.
+            event_subtype: E.g., "threshold_crossed", "satisfied", "updated".
+            value: Current drive value.
+            threshold: The threshold (if relevant).
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"drive.{event_subtype}",
+            data={
+                "drive": drive_name,
+                "value": value,
+                "threshold": threshold,
+            },
+            entity_id=entity_id,
+        )
+
+    async def close(self) -> None:
+        """Close the log file."""
+        if self._file and not self._file.closed:
+            self._file.close()

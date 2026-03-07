@@ -1,0 +1,55 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+*.whl
+venv/
+.venv/
+env/
+.env
+.python-version
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.settings/
+
+# Testing
+.coverage
+htmlcov/
+.pytest_cache/
+.tox/
+
+# Node / UI
+ui/node_modules/
+ui/dist/
+ui/.env
+ui/.env.local
+ui/.env.production
+
+# Data & Storage
+*.db
+*.sqlite
+*.sqlite3
+chroma_data/
+data/
+logs/
+*.jsonl
+
+# Config with secrets
+config.yaml
+
+# OS
+.DS_Store
+Thumbs.db
+*.log
