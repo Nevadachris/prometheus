@@ -1,0 +1,136 @@
+"""WebSocket endpoint for real-time consciousness state streaming.
+
+Clients connect and receive full cognitive state updates on every tick.
+Also supports incoming chat messages via WebSocket.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+ws_router = APIRouter()
+
+logger = logging.getLogger(__name__)
+
+
+class ConnectionManager:
+    """Manages active WebSocket connections."""
+
+    def __init__(self) -> None:
+        self._connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket) -> None:
+        """Accept and register a new connection."""
+        await websocket.accept()
+        self._connections.append(websocket)
+        logger.info(f"WebSocket client connected ({len(self._connections)} total)")
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        """Remove a disconnected client."""
+        if websocket in self._connections:
+            self._connections.remove(websocket)
+        logger.info(f"WebSocket client disconnected ({len(self._connections)} total)")
+
+    async def broadcast(self, data: dict[str, Any]) -> None:
+        """Send data to all connected clients."""
+        disconnected = []
+        for ws in self._connections:
+            try:
+                await ws.send_json(data)
+            except Exception:
+                disconnected.append(ws)
+
+        for ws in disconnected:
+            self.disconnect(ws)
+
+    @property
+    def connection_count(self) -> int:
+        return len(self._connections)
+
+
+# Global connection manager
+manager = ConnectionManager()
+
+
+@ws_router.websocket("/consciousness")
+async def consciousness_stream(websocket: WebSocket) -> None:
+    """WebSocket endpoint for real-time consciousness state streaming.
+
+    Streams:
+    - Full cognitive state on every tick
+    - Drive threshold crossings
+    - Thought events
+    - Dream events
+
+    Receives:
+    - Chat messages: {"type": "chat", "content": "..."}
+    """
+    prometheus = websocket.app.state.prometheus
+
+    await manager.connect(websocket)
+
+    # Subscribe to tick events to broadcast state
+    async def on_tick(event: str, data: dict[str, Any]) -> None:
+        await manager.broadcast({"type": "tick", "data": data})
+
+    async def on_thought(event: str, data: dict[str, Any]) -> None:
+        await manager.broadcast({"type": "thought", "data": data})
+
+    async def on_dream(event: str, data: dict[str, Any]) -> None:
+        await manager.broadcast({"type": "dream", "data": data})
+
+    async def on_drive_crossed(event: str, data: dict[str, Any]) -> None:
+        await manager.broadcast({"type": "drive_threshold", "data": data})
+
+    # Register event handlers
+    if prometheus.event_bus:
+        await prometheus.event_bus.on("tick", on_tick)
+        await prometheus.event_bus.on("consciousness.thought", on_thought)
+        await prometheus.event_bus.on("consciousness.dream", on_dream)
+        await prometheus.event_bus.on("drive.threshold_crossed", on_drive_crossed)
+
+    # Send initial state
+    if prometheus.consciousness:
+        state = prometheus.consciousness.get_state()
+        await websocket.send_json({
+            "type": "initial_state",
+            "data": state.model_dump(),
+        })
+
+    try:
+        while True:
+            # Listen for incoming messages from the client
+            raw = await websocket.receive_text()
+            try:
+                message = json.loads(raw)
+                msg_type = message.get("type", "")
+
+                if msg_type == "chat" and prometheus.consciousness:
+                    content = message.get("content", "")
+                    role = message.get("role", "user")
+                    if content:
+                        await prometheus.consciousness.enqueue_message(role, content)
+                        await websocket.send_json({
+                            "type": "chat_ack",
+                            "data": {"status": "queued", "content": content},
+                        })
+
+                elif msg_type == "ping":
+                    await websocket.send_json({"type": "pong"})
+
+            except json.JSONDecodeError:
+                await websocket.send_json({
+                    "type": "error",
+                    "data": {"message": "Invalid JSON"},
+                })
+
+    except WebSocketDisconnect:
+        manager.disconnect(websocket)
+    except Exception:
+        logger.exception("WebSocket error")
+        manager.disconnect(websocket)
