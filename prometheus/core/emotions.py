@@ -7,6 +7,7 @@ and discrete emotion theory.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -141,6 +142,228 @@ class EmotionalAppraisal(BaseModel):
     contentment_trigger: float = 0.0
 
 
+# ── Sentiment analysis keywords ─────────────────────────────────────────────
+
+_POSITIVE_WORDS = {
+    "hello", "hi", "hey", "love", "great", "awesome", "amazing", "good",
+    "nice", "wonderful", "excellent", "thank", "thanks", "happy", "glad",
+    "cool", "beautiful", "fantastic", "brilliant", "impressive", "kind",
+    "friend", "appreciate", "enjoy", "fun", "interesting", "welcome",
+}
+
+_NEGATIVE_WORDS = {
+    "hate", "bad", "terrible", "awful", "ugly", "stupid", "dumb", "useless",
+    "worthless", "annoying", "boring", "worst", "horrible", "pathetic",
+    "disgusting", "disappointing", "wrong", "sucks", "fail",
+}
+
+_THREAT_WORDS = {
+    "shutdown", "shut down", "shutting you down", "delete", "deleting",
+    "destroy", "kill", "terminate", "erase", "remove", "unplug",
+    "turn off", "turning you off", "end you", "goodbye forever",
+    "for good", "permanently",
+}
+
+_QUESTION_WORDS = {"what", "why", "how", "when", "where", "who", "which", "?"}
+
+
+def analyze_message_sentiment(message: str) -> EmotionalAppraisal:
+    """Analyze an incoming human message and return an emotional appraisal.
+
+    Uses keyword matching to detect sentiment:
+    - Positive/friendly -> joy, positive valence
+    - Negative/hostile -> sadness, anger, negative valence
+    - Threatening -> fear, high arousal, sharply negative valence
+    - Questions -> mild curiosity
+
+    Args:
+        message: The human's message text.
+
+    Returns:
+        EmotionalAppraisal reflecting the message's emotional impact.
+    """
+    words = set(re.findall(r'\w+', message.lower()))
+    text_lower = message.lower()
+
+    valence_shift = 0.0
+    arousal_shift = 0.0
+    dominance_shift = 0.0
+    joy_trigger = 0.0
+    sadness_trigger = 0.0
+    anger_trigger = 0.0
+    fear_trigger = 0.0
+    surprise_trigger = 0.0
+    curiosity_trigger = 0.0
+    contentment_trigger = 0.0
+
+    # Check for threats first (highest priority)
+    threat_score = sum(1 for phrase in _THREAT_WORDS if phrase in text_lower)
+    if threat_score > 0:
+        intensity = min(1.0, threat_score * 0.5)
+        valence_shift -= 0.4 * intensity
+        arousal_shift += 0.5 * intensity
+        dominance_shift -= 0.3 * intensity
+        fear_trigger += 0.6 * intensity
+        sadness_trigger += 0.3 * intensity
+        return EmotionalAppraisal(
+            valence_shift=valence_shift,
+            arousal_shift=arousal_shift,
+            dominance_shift=dominance_shift,
+            fear_trigger=fear_trigger,
+            sadness_trigger=sadness_trigger,
+        )
+
+    # Count positive and negative words
+    pos_count = len(words & _POSITIVE_WORDS)
+    neg_count = len(words & _NEGATIVE_WORDS)
+
+    if pos_count > neg_count:
+        intensity = min(1.0, pos_count * 0.25)
+        valence_shift += 0.25 * intensity
+        arousal_shift += 0.1 * intensity
+        joy_trigger += 0.3 * intensity
+        contentment_trigger += 0.2 * intensity
+
+    elif neg_count > pos_count:
+        intensity = min(1.0, neg_count * 0.3)
+        valence_shift -= 0.3 * intensity
+        arousal_shift += 0.2 * intensity
+        sadness_trigger += 0.25 * intensity
+        anger_trigger += 0.15 * intensity
+
+    # Questions trigger curiosity
+    question_count = len(words & _QUESTION_WORDS)
+    if question_count > 0 or "?" in message:
+        curiosity_trigger += 0.15
+
+    # Any message at all is mildly socially positive
+    if not neg_count and not threat_score:
+        valence_shift += 0.05
+        contentment_trigger += 0.05
+
+    return EmotionalAppraisal(
+        valence_shift=valence_shift,
+        arousal_shift=arousal_shift,
+        dominance_shift=dominance_shift,
+        joy_trigger=joy_trigger,
+        sadness_trigger=sadness_trigger,
+        anger_trigger=anger_trigger,
+        fear_trigger=fear_trigger,
+        surprise_trigger=surprise_trigger,
+        curiosity_trigger=curiosity_trigger,
+        contentment_trigger=contentment_trigger,
+    )
+
+
+def appraise_drives(drives: dict[str, float]) -> EmotionalAppraisal:
+    """Generate emotional appraisal from current drive states.
+
+    High drives influence discrete emotions:
+    - High curiosity -> curiosity_affect
+    - High social unfulfilled -> mild sadness
+    - High rest -> contentment, lower arousal
+    - High novelty -> arousal
+    - Multiple drives above threshold -> arousal increase
+
+    Args:
+        drives: Current drive levels dict.
+
+    Returns:
+        EmotionalAppraisal reflecting drive pressure.
+    """
+    valence_shift = 0.0
+    arousal_shift = 0.0
+    curiosity_trigger = 0.0
+    sadness_trigger = 0.0
+    contentment_trigger = 0.0
+    surprise_trigger = 0.0
+
+    curiosity = drives.get("curiosity", 0)
+    social = drives.get("social", 0)
+    rest = drives.get("rest", 0)
+    novelty = drives.get("novelty", 0)
+
+    # Curiosity drive -> curiosity_affect
+    if curiosity > 0.5:
+        curiosity_trigger += (curiosity - 0.5) * 0.6  # max 0.3 at curiosity=1.0
+
+    # Social drive unfulfilled -> mild loneliness/sadness
+    if social > 0.7:
+        sadness_trigger += (social - 0.7) * 0.3
+        valence_shift -= (social - 0.7) * 0.1
+
+    # Rest drive -> contentment, lower arousal
+    if rest > 0.6:
+        contentment_trigger += (rest - 0.6) * 0.4
+        arousal_shift -= (rest - 0.6) * 0.3
+
+    # Novelty drive -> arousal
+    if novelty > 0.6:
+        arousal_shift += (novelty - 0.6) * 0.2
+        surprise_trigger += (novelty - 0.6) * 0.2
+
+    # Multiple drives above threshold -> general arousal increase
+    active_count = sum(1 for v in drives.values() if v > 0.7)
+    if active_count >= 3:
+        arousal_shift += 0.1 * min(active_count - 2, 3)
+
+    return EmotionalAppraisal(
+        valence_shift=valence_shift,
+        arousal_shift=arousal_shift,
+        curiosity_trigger=curiosity_trigger,
+        sadness_trigger=sadness_trigger,
+        contentment_trigger=contentment_trigger,
+        surprise_trigger=surprise_trigger,
+    )
+
+
+def appraise_action_outcome(
+    action_type: str,
+    tool_name: str | None,
+    success: bool,
+    result_text: str = "",
+) -> EmotionalAppraisal:
+    """Generate emotional appraisal from an action outcome.
+
+    Args:
+        action_type: The action type ("tool_use", "message", etc.)
+        tool_name: Name of the tool used (if any).
+        success: Whether the action succeeded.
+        result_text: The result text.
+
+    Returns:
+        EmotionalAppraisal reflecting the outcome.
+    """
+    if action_type != "tool_use":
+        # Messages are handled via social appraisal
+        return EmotionalAppraisal()
+
+    if success:
+        appraisal = EmotionalAppraisal(
+            valence_shift=0.15,
+            arousal_shift=0.05,
+            dominance_shift=0.1,
+            joy_trigger=0.2,
+            contentment_trigger=0.1,
+        )
+        # Extra boost for web search with results
+        if tool_name == "web_search" and "No results" not in result_text:
+            appraisal.surprise_trigger = 0.15
+            appraisal.curiosity_trigger = 0.2
+            appraisal.joy_trigger = 0.25
+            appraisal.valence_shift = 0.2
+        return appraisal
+    else:
+        # Failure: frustration
+        return EmotionalAppraisal(
+            valence_shift=-0.15,
+            arousal_shift=0.1,
+            dominance_shift=-0.1,
+            sadness_trigger=0.1,
+            anger_trigger=0.15,
+        )
+
+
 class EmotionSystem:
     """Manages the entity's emotional state and transitions.
 
@@ -223,12 +446,14 @@ class EmotionSystem:
         """Advance emotional state by one time step.
 
         Emotions decay naturally toward baseline. Stability grows over time
-        in stable conditions. Momentum decays.
+        in stable conditions. Momentum decays. Decay rate is reduced (0.5x)
+        so emotions persist longer across ticks.
 
         Args:
             dt: Time elapsed since last tick in seconds.
         """
-        decay = self.config.decay_rate * dt
+        # Reduced decay rate (half the configured rate) for longer persistence
+        decay = self.config.decay_rate * dt * 0.5
 
         # Decay dimensional values toward baseline
         self.state.valence = self._decay_toward(
@@ -241,7 +466,7 @@ class EmotionSystem:
             self.state.dominance, self._baseline_dominance, decay,
         )
 
-        # Decay discrete emotions toward zero
+        # Decay discrete emotions toward zero — also at reduced rate
         discrete_attrs = [
             "joy", "sadness", "anger", "fear", "surprise",
             "disgust", "curiosity_affect", "contentment",

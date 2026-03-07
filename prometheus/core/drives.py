@@ -15,6 +15,13 @@ from pydantic import BaseModel, Field
 
 from prometheus.config import DrivesConfig, DriveConfig
 
+# How many seconds the refractory period lasts after satisfaction
+REFRACTORY_DURATION = 30.0
+# Accumulation rate multiplier when above threshold (prevents 1.0 pinning)
+ABOVE_THRESHOLD_RATE_FACTOR = 0.3
+# Accumulation rate multiplier during refractory period
+REFRACTORY_RATE_FACTOR = 0.3
+
 
 class Drive(BaseModel):
     """A single motivational drive."""
@@ -26,7 +33,7 @@ class Drive(BaseModel):
     satisfaction_rate: float = 0.3
     weight: float = 1.0
     last_updated: float = Field(default_factory=time.time)
-    last_satisfied: float = Field(default_factory=time.time)
+    last_satisfied: float = 0.0
 
     @property
     def is_active(self) -> bool:
@@ -45,11 +52,20 @@ class Drive(BaseModel):
             return self.value * self.weight * (1.0 + overshoot)
         return self.value * self.weight
 
+    @property
+    def in_refractory(self) -> bool:
+        """Whether this drive is in its refractory period after satisfaction."""
+        if self.last_satisfied <= 0:
+            return False
+        return (time.time() - self.last_satisfied) < REFRACTORY_DURATION
+
     def tick(self, dt: float) -> bool:
         """Advance the drive by one time step.
 
         The drive value increases by decay_rate * dt, representing the
-        natural build-up of the drive over time.
+        natural build-up of the drive over time. Rate is reduced when:
+        - Drive is above threshold (prevents 1.0 pinning)
+        - Drive is in refractory period after satisfaction
 
         Args:
             dt: Time elapsed since last tick in seconds.
@@ -58,7 +74,19 @@ class Drive(BaseModel):
             True if the drive crossed its threshold during this tick.
         """
         was_below = self.value < self.threshold
-        self.value = min(1.0, self.value + self.decay_rate * dt)
+
+        # Calculate effective rate with modifiers
+        rate = self.decay_rate
+
+        # Above threshold: accumulate at reduced rate to prevent pinning at 1.0
+        if self.value >= self.threshold:
+            rate *= ABOVE_THRESHOLD_RATE_FACTOR
+
+        # Refractory period: further reduce accumulation
+        if self.in_refractory:
+            rate *= REFRACTORY_RATE_FACTOR
+
+        self.value = min(1.0, self.value + rate * dt)
         self.last_updated = time.time()
         crossed = was_below and self.value >= self.threshold
         return crossed
@@ -103,12 +131,14 @@ class Drive(BaseModel):
 ACTION_DRIVE_MAP: dict[str, list[str]] = {
     "web_search": ["curiosity", "novelty"],
     "read": ["curiosity", "competence"],
+    "read_file": ["curiosity", "competence"],
     "chat": ["social", "expression"],
     "message": ["social", "expression"],
     "code": ["competence", "autonomy"],
     "execute_code": ["competence", "curiosity"],
     "journal": ["expression", "rest"],
     "write": ["expression", "competence"],
+    "write_file": ["expression", "competence"],
     "create": ["expression", "autonomy"],
     "explore": ["curiosity", "novelty"],
     "rest": ["rest"],
@@ -116,6 +146,7 @@ ACTION_DRIVE_MAP: dict[str, list[str]] = {
     "learn": ["competence", "curiosity"],
     "share": ["social", "expression"],
     "decide": ["autonomy"],
+    "api_call": ["curiosity", "competence"],
 }
 
 

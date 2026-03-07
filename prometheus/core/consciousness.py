@@ -20,7 +20,13 @@ from pydantic import BaseModel, Field
 
 from prometheus.config import PrometheusConfig, ConsciousnessConfig
 from prometheus.core.drives import DriveSystem
-from prometheus.core.emotions import EmotionSystem, EmotionalAppraisal
+from prometheus.core.emotions import (
+    EmotionSystem,
+    EmotionalAppraisal,
+    analyze_message_sentiment,
+    appraise_drives,
+    appraise_action_outcome,
+)
 from prometheus.core.identity import Identity
 from prometheus.core.thought import ThoughtGenerator, Thought
 from prometheus.core.decision import DecisionEngine, Decision, ActionType
@@ -369,20 +375,31 @@ class ConsciousnessLoop:
     # ── Appraise ──────────────────────────────────────────────────────────
 
     def _appraise(self, perceptions: Perception) -> None:
-        """Emotional reaction to perceptions."""
-        if perceptions.new_messages:
-            appraisal = self._emotions.create_appraisal_from_event(
-                "social_positive", intensity=0.5,
-            )
-            self._emotions.appraise(appraisal)
+        """Emotional reaction to perceptions.
 
+        Applies three layers of emotional appraisal:
+        1. Drive-to-emotion mapping (every tick)
+        2. Message sentiment analysis (when messages arrive)
+        3. Drive crossing arousal (when drives cross threshold)
+        """
+        # 1. Drive-to-emotion mapping: drives influence emotions every tick
+        drive_appraisal = appraise_drives(self._drives.get_state())
+        self._emotions.appraise(drive_appraisal)
+
+        # 2. Message sentiment analysis
+        if perceptions.new_messages:
+            for msg in perceptions.new_messages:
+                content = msg.get("content", "")
+                sentiment_appraisal = analyze_message_sentiment(content)
+                self._emotions.appraise(sentiment_appraisal)
+
+        # 3. Drive crossing arousal
         if perceptions.drive_crossings:
-            # Mild arousal from drive pressure
             appraisal = EmotionalAppraisal(arousal_shift=0.1)
             self._emotions.appraise(appraisal)
 
+        # 4. Boredom during idle
         if not perceptions.new_messages and not perceptions.drive_crossings:
-            # Slight boredom during idle
             if self._drives.get_drive("novelty").value > 0.5:
                 appraisal = self._emotions.create_appraisal_from_event(
                     "boredom", intensity=0.3,
@@ -549,17 +566,23 @@ class ConsciousnessLoop:
         )
         await self._episodic.store(episode)
 
-        # Emotional appraisal of outcome
-        if "error" in result.lower() or "failed" in result.lower():
-            appraisal = self._emotions.create_appraisal_from_event("failure", intensity=0.4)
-            self._emotions.appraise(appraisal)
-            # Frustrate the drives that weren't satisfied
+        # Determine success/failure
+        is_failure = "error" in result.lower() or "failed" in result.lower()
+
+        # Emotional appraisal of outcome using action-specific appraisal
+        outcome_appraisal = appraise_action_outcome(
+            action_type=decision.action_type,
+            tool_name=decision.tool_name,
+            success=not is_failure,
+            result_text=result,
+        )
+        self._emotions.appraise(outcome_appraisal)
+
+        # Frustrate drives on failure
+        if is_failure:
             for drive_name in decision.drives_addressed:
                 if drive_name in self._drives.drives:
                     self._drives.get_drive(drive_name).frustrate(0.05)
-        else:
-            appraisal = self._emotions.create_appraisal_from_event("success", intensity=0.3)
-            self._emotions.appraise(appraisal)
 
     # ── Broadcast ─────────────────────────────────────────────────────────
 

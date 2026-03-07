@@ -15,6 +15,7 @@ function nextId(): string {
 export function useWebSocket() {
   const wsRef = useRef<WebSocket | null>(null);
   const retriesRef = useRef(0);
+  const connectingRef = useRef(false);
   const {
     setConnected,
     setState,
@@ -27,6 +28,8 @@ export function useWebSocket() {
 
   const connect = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    if (connectingRef.current) return;
+    connectingRef.current = true;
 
     const ws = new WebSocket(WS_URL);
     wsRef.current = ws;
@@ -34,16 +37,20 @@ export function useWebSocket() {
     ws.onopen = () => {
       setConnected(true);
       retriesRef.current = 0;
+      connectingRef.current = false;
     };
 
     ws.onclose = () => {
       setConnected(false);
+      connectingRef.current = false;
+      wsRef.current = null;
       const delay = RECONNECT_DELAYS[Math.min(retriesRef.current, RECONNECT_DELAYS.length - 1)];
       retriesRef.current++;
       setTimeout(connect, delay);
     };
 
     ws.onerror = () => {
+      connectingRef.current = false;
       ws.close();
     };
 
@@ -86,6 +93,20 @@ export function useWebSocket() {
           timestamp: Date.now(),
           drive_satisfied: s.dominant_drive ?? undefined,
         });
+
+        // If last action was a message, add it as an entity chat message
+        if (s.last_action === 'message' && s.last_action_result) {
+          const msgContent = s.last_action_result.replace(/^Sent message:\s*/i, '');
+          if (msgContent) {
+            addChatMessage({
+              id: nextId(),
+              role: 'entity',
+              content: msgContent,
+              timestamp: Date.now(),
+              mood: s.mood,
+            });
+          }
+        }
       }
     }
 
@@ -121,6 +142,27 @@ export function useWebSocket() {
       });
     }
 
+    if (type === 'chat_response') {
+      const d = data as { content?: string; mood?: string };
+      if (d.content) {
+        addChatMessage({
+          id: nextId(),
+          role: 'entity',
+          content: d.content,
+          timestamp: Date.now(),
+          mood: d.mood,
+        });
+        // Also add to stream
+        addStreamEntry({
+          id: nextId(),
+          type: 'message',
+          content: d.content,
+          timestamp: Date.now(),
+          mood: d.mood,
+        });
+      }
+    }
+
     if (type === 'chat_ack') {
       // Chat ack handled separately
     }
@@ -143,7 +185,13 @@ export function useWebSocket() {
   useEffect(() => {
     connect();
     return () => {
-      wsRef.current?.close();
+      // Clean up on unmount — prevents double-subscription in StrictMode
+      connectingRef.current = false;
+      if (wsRef.current) {
+        wsRef.current.onclose = null;  // Prevent reconnect on intentional close
+        wsRef.current.close();
+        wsRef.current = null;
+      }
     };
   }, [connect]);
 

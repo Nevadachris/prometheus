@@ -229,8 +229,9 @@ class TestDriveSystem:
         system = DriveSystem(config)
         for _ in range(10):
             system.tick(1.0)
-        # After 10 seconds at 0.1/sec, should be at 1.0 (capped)
-        assert system.drives["curiosity"].value == pytest.approx(1.0)
+        # After 10 seconds, value should be high but rate slows above threshold
+        # so it won't necessarily reach 1.0 in exactly 10 ticks
+        assert system.drives["curiosity"].value > 0.7
 
     def test_satisfy_then_rebuild(self) -> None:
         config = DrivesConfig(
@@ -246,8 +247,15 @@ class TestDriveSystem:
         assert system.drives["curiosity"].value < 0.7
         assert not system.drives["curiosity"].is_active
 
-        # Rebuild over time
+        # With refractory period, rebuild is slower — takes longer to cross threshold
+        # After 5 ticks, drive should have started rebuilding but not yet be active
         for _ in range(5):
+            system.tick(1.0)
+        post_value = system.drives["curiosity"].value
+        assert post_value > 0.3  # Should have grown from satisfied value
+
+        # After enough ticks (past refractory window), it does cross threshold
+        for _ in range(40):
             system.tick(1.0)
         assert system.drives["curiosity"].value > 0.7
 
