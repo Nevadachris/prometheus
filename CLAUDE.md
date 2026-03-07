@@ -1,0 +1,1 @@
+Do not include "Co-Authored-By" attribution or "Generated with Claude Code" in any commit messages or pull request descriptions. Keep all commit messages clean with no AI attribution.
