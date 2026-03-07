@@ -186,7 +186,9 @@ class DecisionEngine:
         dominant_drive = max(active.items(), key=lambda x: x[1])
         drive_name, drive_value = dominant_drive
 
-        # Match drive to best available tool
+        # Match drive to best available tool — prefer tools over messages
+        # when multiple drives are active (makes entity feel autonomous)
+        multiple_active = len(active) >= 2
         best_tool = self._match_drive_to_tool(drive_name, available_tools)
 
         if best_tool:
@@ -195,11 +197,11 @@ class DecisionEngine:
                 tool_name=best_tool["name"],
                 reasoning=f"{drive_name} drive is at {drive_value:.2f}, using {best_tool['name']}",
                 drives_addressed=[drive_name],
-                confidence=0.6,
+                confidence=0.7 if multiple_active else 0.6,
             )
 
-        # Social drive -> send a message
-        if drive_name == "social":
+        # Social drive -> send a message, but only if no tools matched
+        if drive_name == "social" and not multiple_active:
             return Decision(
                 action_type=ActionType.MESSAGE,
                 reasoning=f"Social drive at {drive_value:.2f}, want to connect",
@@ -354,8 +356,10 @@ class DecisionEngine:
                     confidence=0.5,
                 )
 
-        # Check for message intent
-        if any(word in text_lower for word in ["message", "tell", "share", "say", "chat"]):
+        # Check for explicit message intent — require strong signal phrases
+        # to avoid over-triggering on generic words like "say" or "tell"
+        message_phrases = ["send message", "want to message", "want to chat", "reach out"]
+        if any(phrase in text_lower for phrase in message_phrases):
             return Decision(
                 action_type=ActionType.MESSAGE,
                 message=text[:500],

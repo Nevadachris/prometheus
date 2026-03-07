@@ -62,42 +62,47 @@ class EmotionalState(BaseModel):
         }
 
     def get_mood_summary(self) -> str:
-        """Generate a human-readable mood summary."""
-        # Valence description
-        if self.valence > 0.5:
-            mood_parts = ["very positive"]
-        elif self.valence > 0.2:
-            mood_parts = ["positive"]
-        elif self.valence > -0.2:
+        """Generate a human-readable mood summary with richer labels."""
+        # Primary mood based on valence + arousal combination
+        if self.valence > 0.4 and self.arousal > 0.5:
+            mood_parts = ["excited"]
+        elif self.valence > 0.4 and self.arousal <= 0.5:
+            mood_parts = ["delighted"]
+        elif self.valence > 0.1 and self.arousal > 0.5:
+            mood_parts = ["energized"]
+        elif self.valence > 0.1:
+            mood_parts = ["contemplative"]
+        elif self.valence > -0.1:
             mood_parts = ["neutral"]
-        elif self.valence > -0.5:
-            mood_parts = ["somewhat negative"]
+        elif self.valence > -0.4 and self.arousal > 0.5:
+            mood_parts = ["anxious"]
+        elif self.valence > -0.4:
+            mood_parts = ["pensive"]
+        elif self.arousal > 0.5:
+            mood_parts = ["frustrated"]
         else:
-            mood_parts = ["negative"]
+            mood_parts = ["melancholic"]
 
-        # Arousal description
-        if self.arousal > 0.7:
-            mood_parts.append("highly energized")
-        elif self.arousal > 0.4:
-            mood_parts.append("alert")
-        else:
-            mood_parts.append("calm")
-
-        # Dominant discrete emotions
+        # Dominant discrete emotions with richer labels
         discrete = {
-            "joyful": self.joy,
-            "sad": self.sadness,
-            "angry": self.anger,
-            "anxious": self.fear,
-            "surprised": self.surprise,
             "curious": self.curiosity_affect,
+            "joyful": self.joy,
+            "creative": max(self.curiosity_affect * 0.5 + self.joy * 0.5, 0),
             "content": self.contentment,
+            "anxious": self.fear,
+            "frustrated": self.anger,
+            "sad": self.sadness,
+            "surprised": self.surprise,
         }
-        active_emotions = [
-            name for name, val in discrete.items() if val > 0.3
-        ]
+        # Sort by intensity, show top emotions above threshold
+        active_emotions = sorted(
+            [(name, val) for name, val in discrete.items() if val > 0.2],
+            key=lambda x: x[1],
+            reverse=True,
+        )[:3]
         if active_emotions:
-            mood_parts.append("feeling " + " and ".join(active_emotions))
+            labels = [name for name, _ in active_emotions]
+            mood_parts.append("feeling " + " and ".join(labels))
 
         return ", ".join(mood_parts)
 
@@ -282,30 +287,41 @@ def appraise_drives(drives: dict[str, float]) -> EmotionalAppraisal:
     social = drives.get("social", 0)
     rest = drives.get("rest", 0)
     novelty = drives.get("novelty", 0)
+    competence = drives.get("competence", 0)
+    expression = drives.get("expression", 0)
 
-    # Curiosity drive -> curiosity_affect
-    if curiosity > 0.5:
-        curiosity_trigger += (curiosity - 0.5) * 0.6  # max 0.3 at curiosity=1.0
+    # Curiosity drive -> curiosity_affect (proportional floor)
+    if curiosity > 0.3:
+        curiosity_trigger += (curiosity - 0.3) * 0.8  # max ~0.52 at curiosity=0.95
+        valence_shift += curiosity * 0.05  # curiosity is mildly pleasant
 
-    # Social drive unfulfilled -> mild loneliness/sadness
-    if social > 0.7:
-        sadness_trigger += (social - 0.7) * 0.3
-        valence_shift -= (social - 0.7) * 0.1
+    # Social drive unfulfilled -> loneliness/sadness
+    if social > 0.5:
+        sadness_trigger += (social - 0.5) * 0.4
+        valence_shift -= (social - 0.5) * 0.15
 
     # Rest drive -> contentment, lower arousal
-    if rest > 0.6:
-        contentment_trigger += (rest - 0.6) * 0.4
-        arousal_shift -= (rest - 0.6) * 0.3
+    if rest > 0.5:
+        contentment_trigger += (rest - 0.5) * 0.5
+        arousal_shift -= (rest - 0.5) * 0.4
 
-    # Novelty drive -> arousal
-    if novelty > 0.6:
-        arousal_shift += (novelty - 0.6) * 0.2
-        surprise_trigger += (novelty - 0.6) * 0.2
+    # Novelty drive -> arousal + surprise
+    if novelty > 0.4:
+        arousal_shift += (novelty - 0.4) * 0.35
+        surprise_trigger += (novelty - 0.4) * 0.3
+
+    # Competence drive -> mild arousal, dominance
+    if competence > 0.5:
+        arousal_shift += (competence - 0.5) * 0.15
+
+    # Expression drive -> positive valence
+    if expression > 0.5:
+        valence_shift += (expression - 0.5) * 0.1
 
     # Multiple drives above threshold -> general arousal increase
     active_count = sum(1 for v in drives.values() if v > 0.7)
-    if active_count >= 3:
-        arousal_shift += 0.1 * min(active_count - 2, 3)
+    if active_count >= 2:
+        arousal_shift += 0.08 * min(active_count, 4)
 
     return EmotionalAppraisal(
         valence_shift=valence_shift,
@@ -340,27 +356,35 @@ def appraise_action_outcome(
 
     if success:
         appraisal = EmotionalAppraisal(
-            valence_shift=0.15,
-            arousal_shift=0.05,
-            dominance_shift=0.1,
-            joy_trigger=0.2,
-            contentment_trigger=0.1,
+            valence_shift=0.2,
+            arousal_shift=0.1,
+            dominance_shift=0.15,
+            joy_trigger=0.35,
+            contentment_trigger=0.15,
         )
-        # Extra boost for web search with results
+        # Extra boost for web search with results (discovery!)
         if tool_name == "web_search" and "No results" not in result_text:
-            appraisal.surprise_trigger = 0.15
-            appraisal.curiosity_trigger = 0.2
-            appraisal.joy_trigger = 0.25
-            appraisal.valence_shift = 0.2
+            appraisal.surprise_trigger = 0.2
+            appraisal.curiosity_trigger = 0.25
+            appraisal.joy_trigger = 0.4
+            appraisal.valence_shift = 0.25
+        # Code execution success -> competence satisfaction
+        elif tool_name == "execute_code":
+            appraisal.joy_trigger = 0.4
+            appraisal.dominance_shift = 0.2
+        # Journal/writing -> expression satisfaction
+        elif tool_name in ("journal", "write_file"):
+            appraisal.joy_trigger = 0.3
+            appraisal.contentment_trigger = 0.25
         return appraisal
     else:
-        # Failure: frustration
+        # Failure: stronger frustration signal
         return EmotionalAppraisal(
-            valence_shift=-0.15,
-            arousal_shift=0.1,
-            dominance_shift=-0.1,
-            sadness_trigger=0.1,
-            anger_trigger=0.15,
+            valence_shift=-0.2,
+            arousal_shift=0.15,
+            dominance_shift=-0.15,
+            sadness_trigger=0.15,
+            anger_trigger=0.2,
         )
 
 
