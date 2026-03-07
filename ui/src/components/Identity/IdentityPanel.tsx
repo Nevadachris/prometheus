@@ -1,8 +1,9 @@
 /** Identity Panel — personality traits, interests, opinions, self-narrative. */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import { Panel } from '../shared/Panel';
+import { useEntityStore } from '../../stores/entityStore';
 
 interface IdentityData {
   name: string;
@@ -37,21 +38,35 @@ const TRAIT_LABELS: Record<string, { high: string; low: string; color: string }>
 
 export function IdentityPanel() {
   const [identity, setIdentity] = useState<IdentityData | null>(null);
+  const lastTickTime = useEntityStore((s) => s.lastTickTime);
+  const loadedRef = useRef(false);
 
-  useEffect(() => {
-    const load = async () => {
-      try {
-        const res = await fetch('/api/identity');
-        const data = await res.json();
-        if (!data.error) setIdentity(data);
-      } catch {
-        // will retry on next poll
-      }
-    };
-    load();
-    const interval = setInterval(load, 10000);
-    return () => clearInterval(interval);
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch('/api/identity');
+      const data = await res.json();
+      if (!data.error) setIdentity(data);
+    } catch {
+      // silent — will retry on next tick
+    }
   }, []);
+
+  // Fetch once on mount
+  useEffect(() => {
+    load();
+    loadedRef.current = true;
+  }, [load]);
+
+  // Re-fetch when a tick arrives (identity may have changed), but not more than once per 30s
+  const lastRefetchRef = useRef(0);
+  useEffect(() => {
+    if (!loadedRef.current || !lastTickTime) return;
+    const now = Date.now();
+    if (now - lastRefetchRef.current > 30_000) {
+      lastRefetchRef.current = now;
+      load();
+    }
+  }, [lastTickTime, load]);
 
   if (!identity) {
     return (
