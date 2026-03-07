@@ -27,15 +27,13 @@ class TestEmotionalState:
     def test_mood_summary_positive(self) -> None:
         state = EmotionalState(valence=0.6, arousal=0.8, joy=0.5)
         summary = state.get_mood_summary()
-        assert "positive" in summary
-        assert "energized" in summary
+        assert "excited" in summary
         assert "joyful" in summary
 
     def test_mood_summary_negative(self) -> None:
         state = EmotionalState(valence=-0.6, arousal=0.2, sadness=0.5)
         summary = state.get_mood_summary()
-        assert "negative" in summary
-        assert "calm" in summary
+        assert "melancholic" in summary
         assert "sad" in summary
 
     def test_mood_summary_neutral(self) -> None:

@@ -3,7 +3,7 @@
 import pytest
 
 from prometheus.config import DrivesConfig, DriveConfig
-from prometheus.core.drives import Drive, DriveSystem, ACTION_DRIVE_MAP
+from prometheus.core.drives import Drive, DriveSystem, ACTION_DRIVE_MAP, DRIVE_HARD_CAP
 
 
 class TestDrive:
@@ -25,10 +25,10 @@ class TestDrive:
         drive.tick(5.0)
         assert drive.value == pytest.approx(0.5)
 
-    def test_tick_caps_at_1(self) -> None:
-        drive = Drive(name="test", value=0.95, decay_rate=0.1, threshold=0.5)
+    def test_tick_caps_at_hard_cap(self) -> None:
+        drive = Drive(name="test", value=0.90, decay_rate=0.5, threshold=0.99)
         drive.tick(2.0)
-        assert drive.value == 1.0
+        assert drive.value == DRIVE_HARD_CAP
 
     def test_tick_returns_true_on_threshold_crossing(self) -> None:
         drive = Drive(name="test", value=0.65, decay_rate=0.1, threshold=0.7)
@@ -67,15 +67,15 @@ class TestDrive:
         new_val = drive.frustrate(0.2)
         assert new_val == pytest.approx(0.7)
 
-    def test_frustrate_caps_at_1(self) -> None:
+    def test_frustrate_caps_at_hard_cap(self) -> None:
         drive = Drive(name="test", value=0.9)
         new_val = drive.frustrate(0.5)
-        assert new_val == 1.0
+        assert new_val == DRIVE_HARD_CAP
 
     def test_set_value_clamps(self) -> None:
         drive = Drive(name="test")
         drive.set_value(1.5)
-        assert drive.value == 1.0
+        assert drive.value == DRIVE_HARD_CAP
         drive.set_value(-0.5)
         assert drive.value == 0.0
 
@@ -202,8 +202,8 @@ class TestDriveSystem:
         assert system.overall_arousal() == pytest.approx(0.0)
 
         for d in system.drives.values():
-            d.value = 1.0
-        assert system.overall_arousal() == pytest.approx(1.0)
+            d.value = DRIVE_HARD_CAP
+        assert system.overall_arousal() == pytest.approx(DRIVE_HARD_CAP)
 
     def test_get_summary(self, system: DriveSystem) -> None:
         system.drives["curiosity"].value = 0.8
@@ -254,8 +254,8 @@ class TestDriveSystem:
         post_value = system.drives["curiosity"].value
         assert post_value > 0.3  # Should have grown from satisfied value
 
-        # After enough ticks (past refractory window), it does cross threshold
-        for _ in range(40):
+        # After enough ticks (past 60s refractory window), it does cross threshold
+        for _ in range(80):
             system.tick(1.0)
         assert system.drives["curiosity"].value > 0.7
 
@@ -275,6 +275,9 @@ class TestActionDriveMap:
 
     def test_rest_satisfies_rest(self) -> None:
         assert "rest" in ACTION_DRIVE_MAP["rest"]
+
+    def test_thinking_satisfies_curiosity(self) -> None:
+        assert "curiosity" in ACTION_DRIVE_MAP["thinking"]
 
     def test_all_drives_coverable(self) -> None:
         all_drives = {"curiosity", "social", "competence", "autonomy", "novelty", "rest", "expression"}

@@ -21,7 +21,13 @@ class CodeExecutorTool(BaseTool):
     to prevent resource exhaustion.
     """
 
-    def __init__(self, timeout: float = 10.0, max_output_size: int = 5000) -> None:
+    # Preamble injected before user code to handle matplotlib and common setup
+    _PREAMBLE = (
+        "import os as _os; "
+        "_os.environ.setdefault('MPLBACKEND', 'Agg'); "
+    )
+
+    def __init__(self, timeout: float = 30.0, max_output_size: int = 5000) -> None:
         self._timeout = timeout
         self._max_output_size = max_output_size
 
@@ -63,9 +69,12 @@ class CodeExecutorTool(BaseTool):
         if not code:
             return ToolResult(success=False, error="No code provided")
 
+        # Inject preamble for matplotlib Agg backend and other setup
+        full_code = self._PREAMBLE + code
+
         try:
             process = await asyncio.create_subprocess_exec(
-                "python", "-c", code,
+                "python", "-c", full_code,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -96,10 +105,21 @@ class CodeExecutorTool(BaseTool):
                     metadata={"return_code": process.returncode},
                 )
             else:
+                # Extract the most useful error line from stderr
+                error_msg = stderr_str or f"Process exited with code {process.returncode}"
+                # Try to extract just the final exception line for clarity
+                error_lines = [l for l in error_msg.strip().splitlines() if l.strip()]
+                if error_lines:
+                    last_line = error_lines[-1].strip()
+                    # Show the last exception line plus context hint
+                    if len(error_lines) > 1:
+                        error_msg = f"{last_line} (see full traceback in output)"
+                    else:
+                        error_msg = last_line
                 return ToolResult(
                     success=False,
-                    output=stdout_str,
-                    error=stderr_str or f"Process exited with code {process.returncode}",
+                    output=stdout_str + ("\n" + stderr_str if stderr_str else ""),
+                    error=error_msg,
                     metadata={"return_code": process.returncode},
                 )
 

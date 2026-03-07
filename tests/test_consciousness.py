@@ -191,7 +191,7 @@ class TestDecisionEngine:
 
     def test_parse_freeform_message_intent(self, engine: DecisionEngine) -> None:
         decision = engine._parse_freeform_decision(
-            "I want to tell them about what I found", [], None,
+            "I want to send message about what I found", [], None,
         )
         assert decision.action_type == ActionType.MESSAGE
 

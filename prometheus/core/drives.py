@@ -16,11 +16,13 @@ from pydantic import BaseModel, Field
 from prometheus.config import DrivesConfig, DriveConfig
 
 # How many seconds the refractory period lasts after satisfaction
-REFRACTORY_DURATION = 30.0
+REFRACTORY_DURATION = 60.0
 # Accumulation rate multiplier when above threshold (prevents 1.0 pinning)
-ABOVE_THRESHOLD_RATE_FACTOR = 0.3
+ABOVE_THRESHOLD_RATE_FACTOR = 0.2
 # Accumulation rate multiplier during refractory period
-REFRACTORY_RATE_FACTOR = 0.3
+REFRACTORY_RATE_FACTOR = 0.2
+# Hard cap on drive values — prevents pinning at 1.0
+DRIVE_HARD_CAP = 0.95
 
 
 class Drive(BaseModel):
@@ -86,7 +88,7 @@ class Drive(BaseModel):
         if self.in_refractory:
             rate *= REFRACTORY_RATE_FACTOR
 
-        self.value = min(1.0, self.value + rate * dt)
+        self.value = min(DRIVE_HARD_CAP, self.value + rate * dt)
         self.last_updated = time.time()
         crossed = was_below and self.value >= self.threshold
         return crossed
@@ -114,7 +116,7 @@ class Drive(BaseModel):
         Returns:
             The new drive value after frustration.
         """
-        self.value = min(1.0, self.value + amount)
+        self.value = min(DRIVE_HARD_CAP, self.value + amount)
         return self.value
 
     def set_value(self, value: float) -> None:
@@ -123,7 +125,7 @@ class Drive(BaseModel):
         Args:
             value: The new drive value.
         """
-        self.value = max(0.0, min(1.0, value))
+        self.value = max(0.0, min(DRIVE_HARD_CAP, value))
         self.last_updated = time.time()
 
 
@@ -147,6 +149,7 @@ ACTION_DRIVE_MAP: dict[str, list[str]] = {
     "share": ["social", "expression"],
     "decide": ["autonomy"],
     "api_call": ["curiosity", "competence"],
+    "thinking": ["curiosity"],
 }
 
 

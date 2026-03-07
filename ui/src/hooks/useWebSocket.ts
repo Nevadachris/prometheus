@@ -12,6 +12,23 @@ function nextId(): string {
   return `entry-${Date.now()}-${++idCounter}`;
 }
 
+// Dedup tracker: maps content hash to timestamp to prevent duplicate entity messages
+const recentEntityMessages = new Map<string, number>();
+const DEDUP_WINDOW_MS = 10_000;
+
+function isDuplicateEntityMessage(content: string): boolean {
+  // Clean up old entries
+  const now = Date.now();
+  for (const [key, ts] of recentEntityMessages) {
+    if (now - ts > DEDUP_WINDOW_MS) recentEntityMessages.delete(key);
+  }
+  // Normalize: trim and take first 100 chars for matching truncated duplicates
+  const key = content.trim().slice(0, 100);
+  if (recentEntityMessages.has(key)) return true;
+  recentEntityMessages.set(key, now);
+  return false;
+}
+
 export function useWebSocket() {
   const wsRef = useRef<WebSocket | null>(null);
   const retriesRef = useRef(0);
@@ -94,10 +111,10 @@ export function useWebSocket() {
           drive_satisfied: s.dominant_drive ?? undefined,
         });
 
-        // If last action was a message, add it as an entity chat message
+        // If last action was a message, add it as an entity chat message (with dedup)
         if (s.last_action === 'message' && s.last_action_result) {
           const msgContent = s.last_action_result.replace(/^Sent message:\s*/i, '');
-          if (msgContent) {
+          if (msgContent && !isDuplicateEntityMessage(msgContent)) {
             addChatMessage({
               id: nextId(),
               role: 'entity',
@@ -144,7 +161,7 @@ export function useWebSocket() {
 
     if (type === 'chat_response') {
       const d = data as { content?: string; mood?: string };
-      if (d.content) {
+      if (d.content && !isDuplicateEntityMessage(d.content)) {
         addChatMessage({
           id: nextId(),
           role: 'entity',
