@@ -38,9 +38,9 @@ class TestEnvInterpolation:
         assert result == "Bearer sk-12345"
         del os.environ["TEST_API_KEY"]
 
-    def test_interpolate_missing_env_var(self) -> None:
-        with pytest.raises(ValueError, match="Environment variable"):
-            _interpolate_env_vars("${NONEXISTENT_VAR_12345}")
+    def test_interpolate_missing_env_var_returns_empty(self) -> None:
+        result = _interpolate_env_vars("${NONEXISTENT_VAR_12345}")
+        assert result == ""
 
     def test_interpolate_dict(self) -> None:
         os.environ["TEST_VAL"] = "hello"
