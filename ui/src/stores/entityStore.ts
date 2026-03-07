@@ -1,0 +1,93 @@
+/** Zustand store for the entity's cognitive state. */
+
+import { create } from 'zustand';
+import type {
+  ConsciousnessState,
+  StreamEntry,
+  ChatMessage,
+  ActivityEntry,
+  DriveMap,
+} from '../types/entity';
+
+interface EntityStore {
+  // Connection
+  connected: boolean;
+  setConnected: (v: boolean) => void;
+
+  // Consciousness state
+  state: ConsciousnessState | null;
+  setState: (s: ConsciousnessState) => void;
+
+  // Stream of consciousness
+  stream: StreamEntry[];
+  addStreamEntry: (entry: StreamEntry) => void;
+  maxStreamEntries: number;
+
+  // Chat
+  chatMessages: ChatMessage[];
+  addChatMessage: (msg: ChatMessage) => void;
+
+  // Activity log
+  activities: ActivityEntry[];
+  addActivity: (entry: ActivityEntry) => void;
+  maxActivities: number;
+
+  // Drive history (for sparklines)
+  driveHistory: Record<string, number[]>;
+  pushDriveSnapshot: (drives: DriveMap) => void;
+  maxHistory: number;
+
+  // Tick counter for heartbeat
+  lastTickTime: number;
+  setLastTickTime: (t: number) => void;
+}
+
+export const useEntityStore = create<EntityStore>((set, get) => ({
+  // Connection
+  connected: false,
+  setConnected: (v) => set({ connected: v }),
+
+  // State
+  state: null,
+  setState: (s) => set({ state: s }),
+
+  // Stream
+  stream: [],
+  maxStreamEntries: 200,
+  addStreamEntry: (entry) =>
+    set((prev) => ({
+      stream: [entry, ...prev.stream].slice(0, prev.maxStreamEntries),
+    })),
+
+  // Chat
+  chatMessages: [],
+  addChatMessage: (msg) =>
+    set((prev) => ({
+      chatMessages: [...prev.chatMessages, msg],
+    })),
+
+  // Activity
+  activities: [],
+  maxActivities: 100,
+  addActivity: (entry) =>
+    set((prev) => ({
+      activities: [entry, ...prev.activities].slice(0, prev.maxActivities),
+    })),
+
+  // Drive history
+  driveHistory: {},
+  maxHistory: 60,
+  pushDriveSnapshot: (drives) =>
+    set((prev) => {
+      const history = { ...prev.driveHistory };
+      for (const [name, value] of Object.entries(drives)) {
+        if (!history[name]) history[name] = [];
+        history[name] = [...history[name], value].slice(-prev.maxHistory);
+      }
+      return { driveHistory: history };
+    }),
+
+  // Tick
+  lastTickTime: 0,
+  setLastTickTime: (t) => set({ lastTickTime: t }),
+}));
