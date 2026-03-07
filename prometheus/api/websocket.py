@@ -87,12 +87,20 @@ async def consciousness_stream(websocket: WebSocket) -> None:
     async def on_drive_crossed(event: str, data: dict[str, Any]) -> None:
         await manager.broadcast({"type": "drive_threshold", "data": data})
 
+    async def on_message(event: str, data: dict[str, Any]) -> None:
+        await manager.broadcast({"type": "chat_response", "data": data})
+
+    async def on_action(event: str, data: dict[str, Any]) -> None:
+        await manager.broadcast({"type": "action", "data": data})
+
     # Register event handlers
     if prometheus.event_bus:
         await prometheus.event_bus.on("tick", on_tick)
         await prometheus.event_bus.on("consciousness.thought", on_thought)
         await prometheus.event_bus.on("consciousness.dream", on_dream)
         await prometheus.event_bus.on("drive.threshold_crossed", on_drive_crossed)
+        await prometheus.event_bus.on("consciousness.message", on_message)
+        await prometheus.event_bus.on("consciousness.action", on_action)
 
     # Send initial state
     if prometheus.consciousness:

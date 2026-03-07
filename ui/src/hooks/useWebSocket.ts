@@ -86,6 +86,20 @@ export function useWebSocket() {
           timestamp: Date.now(),
           drive_satisfied: s.dominant_drive ?? undefined,
         });
+
+        // If last action was a message, add it as an entity chat message
+        if (s.last_action === 'message' && s.last_action_result) {
+          const msgContent = s.last_action_result.replace(/^Sent message:\s*/i, '');
+          if (msgContent) {
+            addChatMessage({
+              id: nextId(),
+              role: 'entity',
+              content: msgContent,
+              timestamp: Date.now(),
+              mood: s.mood,
+            });
+          }
+        }
       }
     }
 
@@ -119,6 +133,27 @@ export function useWebSocket() {
         timestamp: Date.now(),
         drive: d.drive,
       });
+    }
+
+    if (type === 'chat_response') {
+      const d = data as { content?: string; mood?: string };
+      if (d.content) {
+        addChatMessage({
+          id: nextId(),
+          role: 'entity',
+          content: d.content,
+          timestamp: Date.now(),
+          mood: d.mood,
+        });
+        // Also add to stream
+        addStreamEntry({
+          id: nextId(),
+          type: 'message',
+          content: d.content,
+          timestamp: Date.now(),
+          mood: d.mood,
+        });
+      }
     }
 
     if (type === 'chat_ack') {
