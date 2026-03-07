@@ -1,6 +1,7 @@
 """Entry point for Prometheus — starts the cognitive engine and API server."""
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
@@ -44,7 +45,10 @@ def cli() -> None:
 
 def _start_server(args: argparse.Namespace) -> None:
     """Start the Prometheus server with the consciousness loop."""
+    import uvicorn
+
     from prometheus.config import load_config
+    from prometheus.api.server import create_app
 
     config = load_config(args.config)
 
@@ -53,12 +57,27 @@ def _start_server(args: argparse.Namespace) -> None:
     if args.port:
         config.server.port = args.port
 
+    # Configure logging
+    log_level = config.logging.level.upper()
+    logging.basicConfig(
+        level=getattr(logging, log_level, logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
     print(f"Starting Prometheus ({config.identity.name})...")
     print(f"LLM Provider: {config.llm.provider} ({config.llm.model})")
-    print(f"Server: {config.server.host}:{config.server.port}")
+    print(f"Server: http://{config.server.host}:{config.server.port}")
+    print(f"WebSocket: ws://{config.server.host}:{config.server.port}/ws/consciousness")
     print("---")
-    print("Phase 1 complete — server infrastructure ready.")
-    print("Full consciousness loop will be built in Phase 4.")
+
+    app = create_app(config)
+
+    uvicorn.run(
+        app,
+        host=config.server.host,
+        port=config.server.port,
+        log_level=log_level.lower(),
+    )
 
 
 if __name__ == "__main__":

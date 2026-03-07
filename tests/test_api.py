@@ -1,0 +1,437 @@
+"""Tests for the API server, REST routes, and WebSocket endpoint."""
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from prometheus.config import PrometheusConfig
+from prometheus.api.server import PrometheusApp, create_app
+from prometheus.api.routes import router
+from prometheus.api.websocket import ConnectionManager
+from prometheus.core.consciousness import ConsciousnessLoop, ConsciousnessState
+from prometheus.events.bus import EventBus
+from prometheus.events.logger import EventLogger
+from prometheus.llm.base import LLMProvider, LLMResponse, Message
+from prometheus.memory.episodic import EpisodicMemory
+from prometheus.memory.semantic import SemanticMemory
+from prometheus.tools.registry import ToolRegistry
+
+
+# ── Mock LLM Provider ────────────────────────────────────────────────────────
+
+
+class MockLLMProvider(LLMProvider):
+    """Mock LLM provider for API testing."""
+
+    async def generate(self, messages: list[Message], **kwargs: Any) -> LLMResponse:
+        return LLMResponse(
+            content="Test thought from the entity.",
+            model="mock-model",
+            usage={"input_tokens": 10, "output_tokens": 20},
+        )
+
+    async def generate_structured(
+        self, messages: list[Message], schema: dict[str, Any], **kwargs: Any,
+    ) -> dict[str, Any]:
+        return {"action_type": "wait", "reasoning": "Just observing"}
+
+    async def close(self) -> None:
+        pass
+
+
+# ── Fixtures ─────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def config() -> PrometheusConfig:
+    return PrometheusConfig()
+
+
+@pytest.fixture
+def consciousness_loop(tmp_path: Path) -> ConsciousnessLoop:
+    """Create a consciousness loop with mock LLM for testing."""
+    config = PrometheusConfig()
+    llm = MockLLMProvider()
+    event_bus = EventBus(namespace="test")
+    event_logger = EventLogger(log_path=str(tmp_path / "events.jsonl"))
+    episodic = EpisodicMemory(
+        db_path=str(tmp_path / "chroma"),
+        collection_name="test_api",
+    )
+    semantic = SemanticMemory(db_path=str(tmp_path / "semantic.db"))
+    registry = ToolRegistry()
+
+    return ConsciousnessLoop(
+        config=config,
+        llm=llm,
+        event_bus=event_bus,
+        event_logger=event_logger,
+        episodic_memory=episodic,
+        semantic_memory=semantic,
+        tool_registry=registry,
+    )
+
+
+@pytest.fixture
+def app_with_consciousness(consciousness_loop: ConsciousnessLoop, config: PrometheusConfig) -> TestClient:
+    """Create a test client with a pre-configured consciousness loop."""
+    from fastapi import FastAPI
+    from prometheus.api.routes import router
+    from prometheus.api.websocket import ws_router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.include_router(ws_router, prefix="/ws")
+
+    # Create a PrometheusApp-like object
+    prometheus = MagicMock()
+    prometheus.consciousness = consciousness_loop
+    prometheus.event_bus = consciousness_loop._event_bus
+    prometheus.config = config
+    app.state.prometheus = prometheus
+
+    return TestClient(app)
+
+
+# ── Server Tests ─────────────────────────────────────────────────────────────
+
+
+class TestCreateApp:
+    """Tests for app creation."""
+
+    def test_create_app_returns_fastapi(self, config: PrometheusConfig) -> None:
+        from fastapi import FastAPI
+        app = create_app(config)
+        assert isinstance(app, FastAPI)
+
+    def test_create_app_default_config(self) -> None:
+        from fastapi import FastAPI
+        app = create_app()
+        assert isinstance(app, FastAPI)
+
+    def test_app_has_routes(self, config: PrometheusConfig) -> None:
+        app = create_app(config)
+        paths = [route.path for route in app.routes]
+        assert "/api/health" in paths
+        assert "/api/state" in paths
+        assert "/api/chat" in paths
+
+    def test_app_has_websocket(self, config: PrometheusConfig) -> None:
+        app = create_app(config)
+        paths = [route.path for route in app.routes]
+        assert "/ws/consciousness" in paths
+
+
+# ── Route Tests ──────────────────────────────────────────────────────────────
+
+
+class TestHealthEndpoint:
+    """Tests for the health check endpoint."""
+
+    def test_health(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/health")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "ok"
+        assert data["service"] == "prometheus"
+
+
+class TestStateEndpoint:
+    """Tests for the state endpoint."""
+
+    def test_get_state(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/state")
+        assert response.status_code == 200
+        data = response.json()
+        assert "tick_number" in data
+        assert "drives" in data
+        assert "emotions" in data
+        assert "identity" in data
+
+    def test_state_has_drive_values(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/state").json()
+        assert "curiosity" in data["drives"]
+        assert "social" in data["drives"]
+
+    def test_state_has_emotion_values(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/state").json()
+        assert "valence" in data["emotions"]
+        assert "arousal" in data["emotions"]
+
+
+class TestChatEndpoint:
+    """Tests for the chat endpoint."""
+
+    def test_send_chat(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.post(
+            "/api/chat",
+            json={"role": "user", "content": "Hello there!"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "queued"
+
+    def test_send_chat_default_role(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.post(
+            "/api/chat",
+            json={"content": "Hi!"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "queued"
+
+
+class TestDrivesEndpoint:
+    """Tests for the drives endpoint."""
+
+    def test_get_drives(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/drives")
+        assert response.status_code == 200
+        data = response.json()
+        assert "drives" in data
+        drives = data["drives"]
+        assert "curiosity" in drives
+        assert "value" in drives["curiosity"]
+        assert "threshold" in drives["curiosity"]
+        assert "is_active" in drives["curiosity"]
+        assert "urgency" in drives["curiosity"]
+
+    def test_drives_has_all_seven(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/drives").json()
+        drives = data["drives"]
+        expected = ["curiosity", "social", "competence", "autonomy", "novelty", "rest", "expression"]
+        for name in expected:
+            assert name in drives, f"Missing drive: {name}"
+
+
+class TestEmotionsEndpoint:
+    """Tests for the emotions endpoint."""
+
+    def test_get_emotions(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/emotions")
+        assert response.status_code == 200
+        data = response.json()
+        assert "dimensions" in data
+        assert "discrete" in data
+        assert "meta" in data
+        assert "mood" in data
+
+    def test_emotion_dimensions(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/emotions").json()
+        dims = data["dimensions"]
+        assert "valence" in dims
+        assert "arousal" in dims
+        assert "dominance" in dims
+
+    def test_discrete_emotions(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/emotions").json()
+        discrete = data["discrete"]
+        expected = ["joy", "sadness", "anger", "fear", "surprise", "disgust",
+                    "curiosity_affect", "contentment"]
+        for name in expected:
+            assert name in discrete, f"Missing emotion: {name}"
+
+
+class TestMemoriesEndpoint:
+    """Tests for the memories endpoint."""
+
+    def test_get_memories_empty(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/memories")
+        assert response.status_code == 200
+        data = response.json()
+        assert "memories" in data
+        assert "count" in data
+
+    def test_get_memories_with_limit(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/memories?limit=5")
+        assert response.status_code == 200
+
+
+class TestIdentityEndpoint:
+    """Tests for the identity endpoint."""
+
+    def test_get_identity(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/identity")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] == "Prometheus"
+        assert "self_model" in data
+        assert "personality_summary" in data
+        assert "relationships" in data
+
+    def test_identity_self_model(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/identity").json()
+        model = data["self_model"]
+        assert "openness" in model
+        assert "conscientiousness" in model
+        assert "values" in model
+        assert "interests" in model
+
+
+class TestConfigEndpoint:
+    """Tests for the config update endpoint."""
+
+    def test_update_drive_config(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.post(
+            "/api/config",
+            json={
+                "section": "drives",
+                "values": {"curiosity": {"threshold": 0.8}},
+            },
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "ok"
+
+    def test_update_consciousness_config(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.post(
+            "/api/config",
+            json={
+                "section": "consciousness",
+                "values": {"base_tick_rate": 3.0},
+            },
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "ok"
+
+    def test_update_unknown_section(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.post(
+            "/api/config",
+            json={"section": "nonexistent", "values": {}},
+        )
+        data = response.json()
+        assert data["status"] == "error"
+
+
+class TestToolsEndpoint:
+    """Tests for the tools endpoint."""
+
+    def test_get_tools(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/tools")
+        assert response.status_code == 200
+        data = response.json()
+        assert "tools" in data
+        assert "count" in data
+
+
+# ── WebSocket Connection Manager Tests ───────────────────────────────────────
+
+
+class TestConnectionManager:
+    """Tests for the WebSocket connection manager."""
+
+    def test_initial_state(self) -> None:
+        mgr = ConnectionManager()
+        assert mgr.connection_count == 0
+
+    @pytest.mark.asyncio
+    async def test_connect(self) -> None:
+        mgr = ConnectionManager()
+        ws = AsyncMock()
+        await mgr.connect(ws)
+        assert mgr.connection_count == 1
+        ws.accept.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_disconnect(self) -> None:
+        mgr = ConnectionManager()
+        ws = AsyncMock()
+        await mgr.connect(ws)
+        mgr.disconnect(ws)
+        assert mgr.connection_count == 0
+
+    @pytest.mark.asyncio
+    async def test_disconnect_unknown(self) -> None:
+        mgr = ConnectionManager()
+        ws = AsyncMock()
+        mgr.disconnect(ws)  # Should not raise
+        assert mgr.connection_count == 0
+
+    @pytest.mark.asyncio
+    async def test_broadcast(self) -> None:
+        mgr = ConnectionManager()
+        ws1 = AsyncMock()
+        ws2 = AsyncMock()
+        await mgr.connect(ws1)
+        await mgr.connect(ws2)
+
+        await mgr.broadcast({"type": "test", "data": {}})
+        ws1.send_json.assert_called_once_with({"type": "test", "data": {}})
+        ws2.send_json.assert_called_once_with({"type": "test", "data": {}})
+
+    @pytest.mark.asyncio
+    async def test_broadcast_removes_failed(self) -> None:
+        mgr = ConnectionManager()
+        ws_good = AsyncMock()
+        ws_bad = AsyncMock()
+        ws_bad.send_json.side_effect = Exception("Connection lost")
+        await mgr.connect(ws_good)
+        await mgr.connect(ws_bad)
+        assert mgr.connection_count == 2
+
+        await mgr.broadcast({"type": "test"})
+        assert mgr.connection_count == 1
+
+
+# ── WebSocket Integration Tests ──────────────────────────────────────────────
+
+
+class TestWebSocketEndpoint:
+    """Tests for the WebSocket endpoint."""
+
+    def test_websocket_connect(self, app_with_consciousness: TestClient) -> None:
+        with app_with_consciousness.websocket_connect("/ws/consciousness") as ws:
+            # Should receive initial state
+            data = ws.receive_json()
+            assert data["type"] == "initial_state"
+            assert "data" in data
+            assert "tick_number" in data["data"]
+
+    def test_websocket_chat_message(self, app_with_consciousness: TestClient) -> None:
+        with app_with_consciousness.websocket_connect("/ws/consciousness") as ws:
+            # Consume initial state
+            ws.receive_json()
+
+            # Send chat message
+            ws.send_json({"type": "chat", "content": "Hello!"})
+            response = ws.receive_json()
+            assert response["type"] == "chat_ack"
+            assert response["data"]["status"] == "queued"
+
+    def test_websocket_ping(self, app_with_consciousness: TestClient) -> None:
+        with app_with_consciousness.websocket_connect("/ws/consciousness") as ws:
+            ws.receive_json()  # initial state
+            ws.send_json({"type": "ping"})
+            response = ws.receive_json()
+            assert response["type"] == "pong"
+
+    def test_websocket_invalid_json(self, app_with_consciousness: TestClient) -> None:
+        with app_with_consciousness.websocket_connect("/ws/consciousness") as ws:
+            ws.receive_json()  # initial state
+            ws.send_text("not json at all")
+            response = ws.receive_json()
+            assert response["type"] == "error"
+
+
+# ── PrometheusApp Tests ──────────────────────────────────────────────────────
+
+
+class TestPrometheusApp:
+    """Tests for the PrometheusApp wrapper."""
+
+    def test_init(self, config: PrometheusConfig) -> None:
+        prometheus = PrometheusApp(config)
+        assert prometheus.config == config
+        assert prometheus.consciousness is None
+        assert prometheus.app is not None
+
+    def test_app_has_cors(self, config: PrometheusConfig) -> None:
+        prometheus = PrometheusApp(config)
+        middleware_classes = [m.cls.__name__ for m in prometheus.app.user_middleware]
+        assert "CORSMiddleware" in middleware_classes
