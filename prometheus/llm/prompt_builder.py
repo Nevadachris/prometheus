@@ -108,12 +108,19 @@ class PromptBuilder:
             f"{active_drives}\n\n"
             f"Available actions:\n{tools_description}\n\n"
             f"Based on your current thought, drives, and emotional state, "
-            f"decide what to do next. You can choose to:\n"
-            f"1. Use a tool (specify which one and with what parameters)\n"
-            f"2. Send a message to the human\n"
-            f"3. Continue thinking (wait)\n"
-            f"4. Rest (if rest drive is high)\n\n"
-            f"Respond with your decision and brief reasoning."
+            f"decide what to do next. You MUST respond with valid JSON in this exact format:\n\n"
+            f'{{"action_type": "tool_use"|"message"|"wait"|"rest", '
+            f'"tool_name": "name_of_tool", '
+            f'"tool_args": {{"param1": "value1", "param2": "value2"}}, '
+            f'"message": "text if action_type is message", '
+            f'"reasoning": "brief explanation"}}\n\n'
+            f"IMPORTANT: If action_type is 'tool_use', you MUST provide tool_name AND tool_args "
+            f"with ALL required parameters filled in. For example:\n"
+            f'- web_search: {{"query": "your search query"}}\n'
+            f'- write_file: {{"path": "folder/filename.md", "content": "file contents"}}\n'
+            f'- read_file: {{"path": "folder/filename.txt"}}\n'
+            f'- execute_code: {{"code": "print(\'hello\')"}}\n'
+            f'- journal: {{"entry": "your journal text", "title": "optional title"}}\n'
         )
 
         return [

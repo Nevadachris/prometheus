@@ -9,6 +9,8 @@ and identity shapes the "style."
 from __future__ import annotations
 
 import json
+import logging
+import re
 import time
 from typing import Any
 
@@ -16,6 +18,8 @@ from pydantic import BaseModel, Field
 
 from prometheus.llm.base import LLMProvider
 from prometheus.llm.prompt_builder import PromptBuilder, CognitiveContext
+
+logger = logging.getLogger(__name__)
 
 
 class ActionType:
@@ -38,6 +42,34 @@ class Decision(BaseModel):
     confidence: float = 0.5
     drives_addressed: list[str] = Field(default_factory=list)
     timestamp: float = Field(default_factory=time.time)
+
+
+# Required parameters for each known tool
+TOOL_REQUIRED_PARAMS: dict[str, list[str]] = {
+    "web_search": ["query"],
+    "write_file": ["path", "content"],
+    "read_file": ["path"],
+    "execute_code": ["code"],
+    "journal": ["entry"],
+    "api_call": ["url"],
+}
+
+# Default parameter generators for tools when required params are missing
+TOOL_PARAM_DEFAULTS: dict[str, dict[str, Any]] = {
+    "write_file": {
+        "path": lambda args: f"writings/{int(time.time())}_note.md",
+    },
+}
+
+
+def _generate_defaults(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Fill missing required params with auto-generated defaults where possible."""
+    defaults = TOOL_PARAM_DEFAULTS.get(tool_name, {})
+    filled = dict(args)
+    for key, generator in defaults.items():
+        if key not in filled or not filled[key]:
+            filled[key] = generator(args) if callable(generator) else generator
+    return filled
 
 
 class DecisionEngine:
@@ -104,6 +136,10 @@ class DecisionEngine:
             decision = self._parse_freeform_decision(
                 response.content, available_tools, active_drives,
             )
+
+        # Validate and fix tool args before returning
+        if decision.action_type == ActionType.TOOL_USE and decision.tool_name:
+            decision = self._validate_tool_args(decision, available_tools)
 
         return decision
 
@@ -177,6 +213,56 @@ class DecisionEngine:
             confidence=0.4,
         )
 
+    def _validate_tool_args(
+        self,
+        decision: Decision,
+        available_tools: list[dict[str, Any]],
+    ) -> Decision:
+        """Validate that tool_args has all required parameters.
+
+        If required params are missing, attempt to auto-generate defaults.
+        If that fails, downgrade to WAIT.
+        """
+        tool_name = decision.tool_name
+        if not tool_name:
+            return decision
+
+        # Get required params from our known-tools map
+        required = TOOL_REQUIRED_PARAMS.get(tool_name, [])
+        if not required:
+            # Also check the tool's own parameter schema
+            for tool in available_tools:
+                if tool["name"] == tool_name:
+                    params_schema = tool.get("parameters", {})
+                    required = params_schema.get("required", [])
+                    break
+
+        # Check which required params are missing
+        args = decision.tool_args or {}
+        missing = [p for p in required if not args.get(p)]
+
+        if not missing:
+            return decision
+
+        # Try to fill with defaults
+        filled_args = _generate_defaults(tool_name, args)
+        still_missing = [p for p in required if not filled_args.get(p)]
+
+        if still_missing:
+            logger.warning(
+                f"Tool {tool_name} missing required params: {still_missing}. "
+                f"Downgrading to WAIT."
+            )
+            return Decision(
+                action_type=ActionType.WAIT,
+                reasoning=f"Wanted to use {tool_name} but missing parameters: {', '.join(still_missing)}",
+                confidence=0.3,
+                drives_addressed=decision.drives_addressed,
+            )
+
+        decision.tool_args = filled_args
+        return decision
+
     def _parse_decision(
         self,
         result: dict[str, Any],
@@ -233,7 +319,8 @@ class DecisionEngine:
     ) -> Decision:
         """Parse a freeform LLM response into a Decision.
 
-        Fallback when structured generation fails.
+        Fallback when structured generation fails. Extracts tool names
+        and attempts to parse parameters from the text.
 
         Args:
             text: Raw LLM response text.
@@ -245,12 +332,23 @@ class DecisionEngine:
         """
         text_lower = text.lower()
 
-        # Check for tool mentions
+        # Try to extract structured JSON from the text
+        json_match = re.search(r'\{[^{}]*"action_type"[^{}]*\}', text, re.DOTALL)
+        if json_match:
+            try:
+                parsed = json.loads(json_match.group())
+                return self._parse_decision(parsed, available_tools, active_drives)
+            except (json.JSONDecodeError, KeyError):
+                pass
+
+        # Check for tool mentions and try to extract args
         for tool in available_tools:
             if tool["name"].lower() in text_lower:
+                tool_args = self._extract_tool_args_from_text(text, tool)
                 return Decision(
                     action_type=ActionType.TOOL_USE,
                     tool_name=tool["name"],
+                    tool_args=tool_args,
                     reasoning=text[:200],
                     drives_addressed=tool.get("drives", []),
                     confidence=0.5,
@@ -281,6 +379,44 @@ class DecisionEngine:
             reasoning=text[:200],
             confidence=0.3,
         )
+
+    def _extract_tool_args_from_text(
+        self, text: str, tool: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Best-effort extraction of tool parameters from freeform text.
+
+        Args:
+            text: The LLM response text.
+            tool: The tool metadata dict.
+
+        Returns:
+            Extracted args dict.
+        """
+        args: dict[str, Any] = {}
+        params = tool.get("parameters", {}).get("properties", {})
+
+        for param_name in params:
+            # Look for "param_name: value" or "param_name = value" patterns
+            pattern = rf'{param_name}\s*[:=]\s*["\']?([^"\'\n,}}]+)["\']?'
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                args[param_name] = match.group(1).strip()
+
+        # Special case: for web_search, try to extract query from quotes
+        if tool["name"] == "web_search" and "query" not in args:
+            quote_match = re.search(r'["\']([^"\']{5,})["\']', text)
+            if quote_match:
+                args["query"] = quote_match.group(1)
+            else:
+                # Use the last sentence as query
+                sentences = text.strip().split(".")
+                for s in reversed(sentences):
+                    s = s.strip()
+                    if len(s) > 10:
+                        args["query"] = s[:100]
+                        break
+
+        return args
 
     def _match_drive_to_tool(
         self, drive_name: str, tools: list[dict[str, Any]],
