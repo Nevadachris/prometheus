@@ -161,6 +161,9 @@ class ConsciousnessLoop:
         self._message_queue: asyncio.Queue[dict[str, str]] = asyncio.Queue()
         # Tool result queue (from previous tick actions)
         self._pending_results: list[dict[str, Any]] = []
+        # Consecutive message cooldown tracking
+        self._consecutive_messages: int = 0
+        self._max_consecutive_messages: int = 2
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -202,6 +205,8 @@ class ConsciousnessLoop:
             content: Message content.
         """
         await self._message_queue.put({"role": role, "content": content})
+        # Reset message cooldown when user interacts
+        self._consecutive_messages = 0
 
     # ── Main Loop ─────────────────────────────────────────────────────────
 
@@ -471,7 +476,7 @@ class ConsciousnessLoop:
             for d in self._drives.get_active_drives()
         ]
 
-        # For chat responses, decide to message directly
+        # For chat responses, decide to message directly (always respond to users)
         if thought.thought_type == "social" and thought.triggered_by.startswith("message from"):
             return Decision(
                 action_type=ActionType.MESSAGE,
@@ -483,19 +488,43 @@ class ConsciousnessLoop:
 
         # If no drives are strongly active, use heuristic (no LLM call)
         if not self._drives.any_drive_active():
-            return self._decision_engine.decide_without_llm(
+            decision = self._decision_engine.decide_without_llm(
                 self._drives.get_state(),
                 available_tools,
                 self._emotions.get_dict(),
             )
+        else:
+            # Full LLM-based decision
+            decision = await self._decision_engine.decide(
+                context,
+                thought.content,
+                available_tools,
+                active_drives,
+            )
 
-        # Full LLM-based decision
-        decision = await self._decision_engine.decide(
-            context,
-            thought.content,
-            available_tools,
-            active_drives,
-        )
+        # Enforce message cooldown: if we've sent too many consecutive autonomous
+        # messages, redirect to tool_use or wait instead
+        if (decision.action_type == ActionType.MESSAGE
+                and self._consecutive_messages >= self._max_consecutive_messages):
+            best_tool = self._decision_engine._match_drive_to_tool(
+                self._drives.get_dominant_drive().name if self._drives.get_dominant_drive() else "curiosity",
+                available_tools,
+            )
+            if best_tool:
+                decision = Decision(
+                    action_type=ActionType.TOOL_USE,
+                    tool_name=best_tool["name"],
+                    reasoning="Redirecting from message to tool use (cooldown active)",
+                    drives_addressed=best_tool.get("drives", []),
+                    confidence=0.6,
+                )
+            else:
+                decision = Decision(
+                    action_type=ActionType.WAIT,
+                    reasoning="Message cooldown active, waiting",
+                    confidence=0.5,
+                )
+
         return decision
 
     # ── Act ───────────────────────────────────────────────────────────────
@@ -509,6 +538,9 @@ class ConsciousnessLoop:
 
             # Satisfy drives associated with the tool
             self._drives.satisfy_action(decision.tool_name)
+
+            # Reset message cooldown on non-message action
+            self._consecutive_messages = 0
 
             action_desc = f"Used {decision.tool_name}"
             outcome = result.output if result.success else f"Error: {result.error}"
@@ -532,6 +564,9 @@ class ConsciousnessLoop:
                 "content": decision.message,
             })
 
+            # Track consecutive messages for cooldown
+            self._consecutive_messages += 1
+
             # Satisfy social and expression drives
             self._drives.satisfy_action("message")
 
@@ -545,6 +580,7 @@ class ConsciousnessLoop:
 
         elif decision.action_type == ActionType.REST:
             self._drives.satisfy_action("rest")
+            self._consecutive_messages = 0
             self._working_memory.add(
                 "[Rest] Entering rest mode",
                 item_type="event",
