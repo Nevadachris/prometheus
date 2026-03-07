@@ -1,0 +1,301 @@
+"""Action selection based on active drives, available tools, current thought, and emotional state.
+
+The decision system is the multi-layered pipeline that translates drives
+and thoughts into concrete actions. It doesn't just pick randomly — drives
+create the "why," memory creates the "what," emotion colors the "how,"
+and identity shapes the "style."
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from prometheus.llm.base import LLMProvider
+from prometheus.llm.prompt_builder import PromptBuilder, CognitiveContext
+
+
+class ActionType:
+    """Constants for action types."""
+
+    TOOL_USE = "tool_use"
+    MESSAGE = "message"
+    WAIT = "wait"
+    REST = "rest"
+
+
+class Decision(BaseModel):
+    """A decision made by the entity."""
+
+    action_type: str = ActionType.WAIT
+    tool_name: str | None = None
+    tool_args: dict[str, Any] = Field(default_factory=dict)
+    message: str | None = None
+    reasoning: str = ""
+    confidence: float = 0.5
+    drives_addressed: list[str] = Field(default_factory=list)
+    timestamp: float = Field(default_factory=time.time)
+
+
+class DecisionEngine:
+    """Selects actions based on the entity's current cognitive state.
+
+    The decision pipeline:
+    1. Drives create the "why" — which drive needs attention
+    2. Memory creates the "what" — relevant context from past experience
+    3. Emotion colors the "how" — approach style
+    4. Identity shapes the "style" — personality-influenced decisions
+    5. LLM synthesizes — generates coherent decision from all inputs
+    """
+
+    DECISION_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "action_type": {
+                "type": "string",
+                "enum": ["tool_use", "message", "wait", "rest"],
+            },
+            "tool_name": {"type": "string"},
+            "tool_args": {"type": "object"},
+            "message": {"type": "string"},
+            "reasoning": {"type": "string"},
+        },
+        "required": ["action_type", "reasoning"],
+    }
+
+    def __init__(self, llm: LLMProvider, prompt_builder: PromptBuilder | None = None) -> None:
+        self._llm = llm
+        self._prompt_builder = prompt_builder or PromptBuilder()
+
+    async def decide(
+        self,
+        context: CognitiveContext,
+        thought: str,
+        available_tools: list[dict[str, Any]],
+        active_drives: list[dict[str, Any]] | None = None,
+    ) -> Decision:
+        """Make a decision about what action to take.
+
+        Args:
+            context: Full cognitive state.
+            thought: The entity's current internal monologue.
+            available_tools: List of tool descriptions with drive metadata.
+            active_drives: Drives currently above threshold.
+
+        Returns:
+            A Decision specifying the chosen action.
+        """
+        messages = self._prompt_builder.build_decision_prompt(
+            context, thought, available_tools,
+        )
+
+        try:
+            result = await self._llm.generate_structured(
+                messages,
+                schema=self.DECISION_SCHEMA,
+            )
+            decision = self._parse_decision(result, available_tools, active_drives)
+        except Exception:
+            # If structured generation fails, try regular generation and parse
+            response = await self._llm.generate(messages)
+            decision = self._parse_freeform_decision(
+                response.content, available_tools, active_drives,
+            )
+
+        return decision
+
+    def decide_without_llm(
+        self,
+        drives: dict[str, float],
+        available_tools: list[dict[str, Any]],
+        emotional_state: dict[str, float] | None = None,
+    ) -> Decision:
+        """Make a quick decision without LLM (for cost optimization).
+
+        Used when the decision is straightforward — e.g., rest drive is
+        overwhelming, or no drives are active.
+
+        Args:
+            drives: Current drive levels.
+            available_tools: Available tools.
+            emotional_state: Current emotional state.
+
+        Returns:
+            A heuristic-based Decision.
+        """
+        emotions = emotional_state or {}
+
+        # Check if rest is dominant
+        rest_level = drives.get("rest", 0)
+        if rest_level > 0.8:
+            return Decision(
+                action_type=ActionType.REST,
+                reasoning="Rest drive is very high, entering rest mode",
+                drives_addressed=["rest"],
+                confidence=0.9,
+            )
+
+        # Find highest drive above threshold
+        active = {k: v for k, v in drives.items() if v > 0.5}
+        if not active:
+            return Decision(
+                action_type=ActionType.WAIT,
+                reasoning="No drives are particularly urgent",
+                confidence=0.8,
+            )
+
+        dominant_drive = max(active.items(), key=lambda x: x[1])
+        drive_name, drive_value = dominant_drive
+
+        # Match drive to best available tool
+        best_tool = self._match_drive_to_tool(drive_name, available_tools)
+
+        if best_tool:
+            return Decision(
+                action_type=ActionType.TOOL_USE,
+                tool_name=best_tool["name"],
+                reasoning=f"{drive_name} drive is at {drive_value:.2f}, using {best_tool['name']}",
+                drives_addressed=[drive_name],
+                confidence=0.6,
+            )
+
+        # Social drive -> send a message
+        if drive_name == "social":
+            return Decision(
+                action_type=ActionType.MESSAGE,
+                reasoning=f"Social drive at {drive_value:.2f}, want to connect",
+                drives_addressed=["social"],
+                confidence=0.6,
+            )
+
+        return Decision(
+            action_type=ActionType.WAIT,
+            reasoning=f"{drive_name} drive active but no suitable action found",
+            confidence=0.4,
+        )
+
+    def _parse_decision(
+        self,
+        result: dict[str, Any],
+        available_tools: list[dict[str, Any]],
+        active_drives: list[dict[str, Any]] | None,
+    ) -> Decision:
+        """Parse a structured LLM response into a Decision.
+
+        Args:
+            result: Parsed JSON from LLM.
+            available_tools: Available tools for validation.
+            active_drives: Active drives for tagging.
+
+        Returns:
+            Validated Decision.
+        """
+        action_type = result.get("action_type", ActionType.WAIT)
+        tool_name = result.get("tool_name")
+        tool_args = result.get("tool_args", {})
+        message = result.get("message")
+        reasoning = result.get("reasoning", "")
+
+        # Validate tool name if action is tool_use
+        if action_type == ActionType.TOOL_USE and tool_name:
+            valid_tools = {t["name"] for t in available_tools}
+            if tool_name not in valid_tools:
+                action_type = ActionType.WAIT
+                reasoning = f"Wanted to use {tool_name} but it's not available"
+                tool_name = None
+
+        # Determine which drives this addresses
+        drives_addressed = []
+        if tool_name and active_drives:
+            for tool in available_tools:
+                if tool["name"] == tool_name:
+                    drives_addressed = tool.get("drives", [])
+                    break
+
+        return Decision(
+            action_type=action_type,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            message=message,
+            reasoning=reasoning,
+            drives_addressed=drives_addressed,
+            confidence=0.7,
+        )
+
+    def _parse_freeform_decision(
+        self,
+        text: str,
+        available_tools: list[dict[str, Any]],
+        active_drives: list[dict[str, Any]] | None,
+    ) -> Decision:
+        """Parse a freeform LLM response into a Decision.
+
+        Fallback when structured generation fails.
+
+        Args:
+            text: Raw LLM response text.
+            available_tools: Available tools.
+            active_drives: Active drives.
+
+        Returns:
+            Best-effort parsed Decision.
+        """
+        text_lower = text.lower()
+
+        # Check for tool mentions
+        for tool in available_tools:
+            if tool["name"].lower() in text_lower:
+                return Decision(
+                    action_type=ActionType.TOOL_USE,
+                    tool_name=tool["name"],
+                    reasoning=text[:200],
+                    drives_addressed=tool.get("drives", []),
+                    confidence=0.5,
+                )
+
+        # Check for message intent
+        if any(word in text_lower for word in ["message", "tell", "share", "say", "chat"]):
+            return Decision(
+                action_type=ActionType.MESSAGE,
+                message=text[:500],
+                reasoning="Detected intent to communicate",
+                drives_addressed=["social", "expression"],
+                confidence=0.5,
+            )
+
+        # Check for rest intent
+        if any(word in text_lower for word in ["rest", "sleep", "relax", "pause"]):
+            return Decision(
+                action_type=ActionType.REST,
+                reasoning="Detected intent to rest",
+                drives_addressed=["rest"],
+                confidence=0.5,
+            )
+
+        # Default to wait
+        return Decision(
+            action_type=ActionType.WAIT,
+            reasoning=text[:200],
+            confidence=0.3,
+        )
+
+    def _match_drive_to_tool(
+        self, drive_name: str, tools: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Find the best tool to satisfy a given drive.
+
+        Args:
+            drive_name: The drive to satisfy.
+            tools: Available tools.
+
+        Returns:
+            Best matching tool or None.
+        """
+        matching = [
+            tool for tool in tools
+            if drive_name in tool.get("drives", [])
+        ]
+        return matching[0] if matching else None
