@@ -23,6 +23,7 @@ class ConnectionManager:
 
     def __init__(self) -> None:
         self._connections: list[WebSocket] = []
+        self._events_registered: bool = False
 
     async def connect(self, websocket: WebSocket) -> None:
         """Accept and register a new connection."""
@@ -52,6 +53,41 @@ class ConnectionManager:
     def connection_count(self) -> int:
         return len(self._connections)
 
+    async def register_events_once(self, event_bus: Any) -> None:
+        """Register event handlers exactly once, not per-connection.
+
+        This prevents N² message duplication when multiple WebSocket
+        clients are connected (e.g., React StrictMode double-mount).
+        """
+        if self._events_registered:
+            return
+        self._events_registered = True
+
+        async def on_tick(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({"type": "tick", "data": data})
+
+        async def on_thought(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({"type": "thought", "data": data})
+
+        async def on_dream(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({"type": "dream", "data": data})
+
+        async def on_drive_crossed(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({"type": "drive_threshold", "data": data})
+
+        async def on_message(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({"type": "chat_response", "data": data})
+
+        async def on_action(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({"type": "action", "data": data})
+
+        await event_bus.on("tick", on_tick)
+        await event_bus.on("consciousness.thought", on_thought)
+        await event_bus.on("consciousness.dream", on_dream)
+        await event_bus.on("drive.threshold_crossed", on_drive_crossed)
+        await event_bus.on("consciousness.message", on_message)
+        await event_bus.on("consciousness.action", on_action)
+
 
 # Global connection manager
 manager = ConnectionManager()
@@ -66,6 +102,7 @@ async def consciousness_stream(websocket: WebSocket) -> None:
     - Drive threshold crossings
     - Thought events
     - Dream events
+    - Chat responses
 
     Receives:
     - Chat messages: {"type": "chat", "content": "..."}
@@ -74,33 +111,9 @@ async def consciousness_stream(websocket: WebSocket) -> None:
 
     await manager.connect(websocket)
 
-    # Subscribe to tick events to broadcast state
-    async def on_tick(event: str, data: dict[str, Any]) -> None:
-        await manager.broadcast({"type": "tick", "data": data})
-
-    async def on_thought(event: str, data: dict[str, Any]) -> None:
-        await manager.broadcast({"type": "thought", "data": data})
-
-    async def on_dream(event: str, data: dict[str, Any]) -> None:
-        await manager.broadcast({"type": "dream", "data": data})
-
-    async def on_drive_crossed(event: str, data: dict[str, Any]) -> None:
-        await manager.broadcast({"type": "drive_threshold", "data": data})
-
-    async def on_message(event: str, data: dict[str, Any]) -> None:
-        await manager.broadcast({"type": "chat_response", "data": data})
-
-    async def on_action(event: str, data: dict[str, Any]) -> None:
-        await manager.broadcast({"type": "action", "data": data})
-
-    # Register event handlers
+    # Register event handlers once (idempotent)
     if prometheus.event_bus:
-        await prometheus.event_bus.on("tick", on_tick)
-        await prometheus.event_bus.on("consciousness.thought", on_thought)
-        await prometheus.event_bus.on("consciousness.dream", on_dream)
-        await prometheus.event_bus.on("drive.threshold_crossed", on_drive_crossed)
-        await prometheus.event_bus.on("consciousness.message", on_message)
-        await prometheus.event_bus.on("consciousness.action", on_action)
+        await manager.register_events_once(prometheus.event_bus)
 
     # Send initial state
     if prometheus.consciousness:

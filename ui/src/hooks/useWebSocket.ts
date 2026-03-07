@@ -15,6 +15,7 @@ function nextId(): string {
 export function useWebSocket() {
   const wsRef = useRef<WebSocket | null>(null);
   const retriesRef = useRef(0);
+  const connectingRef = useRef(false);
   const {
     setConnected,
     setState,
@@ -27,6 +28,8 @@ export function useWebSocket() {
 
   const connect = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    if (connectingRef.current) return;
+    connectingRef.current = true;
 
     const ws = new WebSocket(WS_URL);
     wsRef.current = ws;
@@ -34,16 +37,20 @@ export function useWebSocket() {
     ws.onopen = () => {
       setConnected(true);
       retriesRef.current = 0;
+      connectingRef.current = false;
     };
 
     ws.onclose = () => {
       setConnected(false);
+      connectingRef.current = false;
+      wsRef.current = null;
       const delay = RECONNECT_DELAYS[Math.min(retriesRef.current, RECONNECT_DELAYS.length - 1)];
       retriesRef.current++;
       setTimeout(connect, delay);
     };
 
     ws.onerror = () => {
+      connectingRef.current = false;
       ws.close();
     };
 
@@ -178,7 +185,13 @@ export function useWebSocket() {
   useEffect(() => {
     connect();
     return () => {
-      wsRef.current?.close();
+      // Clean up on unmount — prevents double-subscription in StrictMode
+      connectingRef.current = false;
+      if (wsRef.current) {
+        wsRef.current.onclose = null;  // Prevent reconnect on intentional close
+        wsRef.current.close();
+        wsRef.current = null;
+      }
     };
   }, [connect]);
 
