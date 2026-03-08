@@ -135,8 +135,11 @@ class PromptBuilder:
             f"AFTER SEARCHING: If web_search returned results with URLs, use web_fetch to read\n"
             f"the most interesting page. Searching alone just gives summaries — fetch the full content.\n\n"
             f"SHELL PATHS: Each shell command starts in /home/prometheus. Use absolute paths or\n"
-            f"'cd <dir> && <cmd>' to work in subdirectories. Check existing projects with\n"
-            f"'ls ~/projects' before creating new ones — prefer deepening existing work.\n"
+            f"'cd <dir> && <cmd>' to work in subdirectories.\n\n"
+            f"PROJECT DEPTH: Before creating a new project directory, ALWAYS check what already\n"
+            f"exists with 'ls ~/projects'. Prefer deepening existing projects (add features,\n"
+            f"improve code, write tests, add documentation) over starting new ones. Creating\n"
+            f"too many shallow projects is wasteful — depth and iteration show real competence.\n"
         )
 
         return [
