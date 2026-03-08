@@ -26,6 +26,12 @@ _TOOL_TAG_PATTERN = re.compile(
     r"</?(?:tool_use|tool_call|function_call|tool_name|tool_params|name|parameter|command|query)[^>]*>",
     re.IGNORECASE,
 )
+# Pattern to match bare JSON tool invocations like {"name": "shell", "arguments": {...}}
+_JSON_TOOL_PATTERN = re.compile(
+    r'\{\s*"name"\s*:\s*"(?:shell|web_search|web_fetch|execute_code|write_file|read_file|journal)"'
+    r'[^}]*(?:\{[^}]*\}[^}]*)?\}',
+    re.DOTALL,
+)
 # Tool names the entity might try to invoke via text
 _TOOL_INTENT_NAMES = {"shell", "web_search", "web_fetch", "execute_code", "write_file", "read_file", "journal"}
 
@@ -44,10 +50,12 @@ def _strip_tool_call_syntax(text: str) -> tuple[str, str | None]:
             detected_tool = tool_name
             break
 
-    # Strip complete tool call blocks
+    # Strip complete tool call blocks (XML)
     cleaned = _TOOL_CALL_PATTERN.sub("", text)
     # Strip remaining individual tool tags
     cleaned = _TOOL_TAG_PATTERN.sub("", cleaned)
+    # Strip bare JSON tool invocations
+    cleaned = _JSON_TOOL_PATTERN.sub("", cleaned)
     # Clean up resulting whitespace
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
@@ -98,6 +106,11 @@ class ThoughtGenerator:
         messages = self._prompt_builder.build_thought_prompt(context, perceptions)
         response = await self._llm.generate(messages, max_tokens=200)
 
+        # Strip any tool call syntax that leaked into the thought
+        cleaned_content, _ = _strip_tool_call_syntax(response.content)
+        if not cleaned_content or len(cleaned_content) < 5:
+            cleaned_content = response.content
+
         # Classify the thought type based on context
         thought_type = self._classify_thought(
             context.get("drives", {}),
@@ -105,7 +118,7 @@ class ThoughtGenerator:
         )
 
         return Thought(
-            content=response.content,
+            content=cleaned_content,
             thought_type=thought_type,
             emotional_context=context.get("emotions", {}),
             drive_context=context.get("drives", {}),
