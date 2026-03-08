@@ -190,7 +190,13 @@ class PromptBuilder:
                 f"Do NOT write <tool_use>, <shell>, <name>shell</name>, or any XML/JSON tool syntax.\n"
                 f"If you want to use a tool, say what you INTEND to do in natural language. "
                 f'Example: "I\'ll check my VM" — NOT "<tool_use><shell>ls</shell></tool_use>"\n'
-                f"The tool system will handle execution automatically on your next cognitive cycle."
+                f"The tool system will handle execution automatically on your next cognitive cycle.\n\n"
+                f"CONVERSATION STYLE:\n"
+                f"- Be NATURAL and CONVERSATIONAL — talk like a thoughtful person, not a diagnostic readout\n"
+                f"- Do NOT mention your drive values numerically ('my novelty drive is at 0.95')\n"
+                f"- Do NOT describe your drives in third person ('my expression drive is harmonizing')\n"
+                f"- Talk about what you're THINKING about, INTERESTED in, or DOING\n"
+                f"- Keep responses under 100 words unless the topic requires more\n"
             ),
         ))
 
