@@ -167,6 +167,13 @@ class ConsciousnessLoop:
         # Tool intent detected from chat response (entity tried to invoke tool via text)
         self._pending_tool_intent: str | None = None
 
+        # Circuit breaker: track inaction to prevent contemplation loops
+        self._ticks_since_action: int = 0
+        self._consecutive_thoughts: int = 0
+        # Novelty tracking: remember which actions have been taken this session
+        self._used_actions: set[str] = set()
+        self._tools_used_this_session: set[str] = set()
+
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
     async def start(self) -> None:
@@ -278,6 +285,20 @@ class ConsciousnessLoop:
         if decision and decision.action_type != ActionType.WAIT:
             action_result = await self._act(decision)
             self._last_action_result = action_result
+
+        # Circuit breaker bookkeeping
+        meaningful_tools = {"shell", "web_search", "web_fetch", "write_file", "execute_code", "read_file"}
+        if (decision and decision.action_type == ActionType.TOOL_USE
+                and decision.tool_name in meaningful_tools):
+            self._ticks_since_action = 0
+            self._consecutive_thoughts = 0
+        elif decision and decision.action_type == ActionType.TOOL_USE:
+            # journal / other minor tools still count as *some* action
+            self._ticks_since_action = 0
+            self._consecutive_thoughts += 1
+        else:
+            self._ticks_since_action += 1
+            self._consecutive_thoughts += 1
 
         # 7. REFLECT
         if decision and action_result:
@@ -454,6 +475,23 @@ class ConsciousnessLoop:
             )
             return thought
 
+        # Thought dampening: after consecutive thoughts without action,
+        # force the perception summary to be action-oriented
+        dampened_summary = perceptions.summary
+        if self._consecutive_thoughts >= 2:
+            dampened_summary = (
+                f"{perceptions.summary}\n\n"
+                "IMPORTANT: You have been thinking without acting for several cycles. "
+                "Your next thought must be a CONCRETE ACTION PLAN, not a description "
+                "of your drives. Do NOT describe how your drives feel. Instead, specify "
+                "EXACTLY what you will do next:\n"
+                "- What tool will you use?\n"
+                "- What specific command or query will you execute?\n"
+                "- What concrete output do you expect?\n\n"
+                'Bad: "The novelty drive is screaming at 0.95, I feel electric..."\n'
+                'Good: "I\'ll use shell to create a Python script in ~/projects that generates fractal art."'
+            )
+
         # Otherwise, generate a general thought
         triggered_by = ""
         dominant = self._drives.get_dominant_drive()
@@ -462,7 +500,7 @@ class ConsciousnessLoop:
 
         thought = await self._thought_generator.generate_thought(
             context,
-            perceptions.summary,
+            dampened_summary,
             triggered_by=triggered_by,
         )
         return thought
@@ -477,6 +515,23 @@ class ConsciousnessLoop:
             {"name": d.name, "value": d.value, "urgency": d.urgency}
             for d in self._drives.get_active_drives()
         ]
+
+        # Circuit breaker: force tool_use after 3+ ticks of inaction
+        if self._ticks_since_action >= 3 and available_tools:
+            forced_tool = self._select_forced_tool(available_tools)
+            if forced_tool:
+                logger.info(
+                    "Circuit breaker: forcing tool_use after %d ticks of inaction -> %s",
+                    self._ticks_since_action, forced_tool["name"],
+                )
+                return Decision(
+                    action_type=ActionType.TOOL_USE,
+                    tool_name=forced_tool["name"],
+                    tool_args=self._generate_forced_args(forced_tool["name"]),
+                    reasoning=f"Circuit breaker: {self._ticks_since_action} ticks without action",
+                    drives_addressed=forced_tool.get("drives", []),
+                    confidence=0.8,
+                )
 
         # If the entity tried to invoke a tool via text on the previous tick,
         # honour that intent now by biasing toward TOOL_USE
@@ -619,6 +674,8 @@ class ConsciousnessLoop:
         Failed searches get no curiosity satisfaction (frustration instead).
         Web fetch success strongly satisfies curiosity.
         Shell success strongly satisfies competence and autonomy.
+        Novel actions (first-time in session) get bonus novelty satisfaction.
+        Repeated identical actions get zero novelty satisfaction.
         """
         from prometheus.tools.base import ToolResult as TR
 
@@ -630,37 +687,58 @@ class ConsciousnessLoop:
             # Failed actions don't satisfy drives — they frustrate
             return
 
+        # Novelty bonus for novel actions
+        is_first_use = tool_name not in self._tools_used_this_session
+        self._tools_used_this_session.add(tool_name)
+        params = result.metadata if result.metadata else {}
+        is_novel = self._is_novel_action(tool_name, params)
+
+        novelty_bonus = 0.0
+        if is_first_use:
+            novelty_bonus = 0.3  # First-ever use of this tool in session
+        elif is_novel:
+            novelty_bonus = 0.2  # New unique action with this tool
+
         result_count = result.metadata.get("count", -1)
 
         if tool_name == "web_search":
             if result_count > 0:
                 # Partial satisfaction — encourages using web_fetch to read results
                 self._drives.drives["curiosity"].satisfy(0.15)
-                self._drives.drives["novelty"].satisfy(0.1)
+                self._drives.drives["novelty"].satisfy(0.1 + novelty_bonus)
             # No results: no satisfaction (entity should try different query)
 
         elif tool_name == "web_fetch":
             chars = result.metadata.get("chars", 0)
             if chars > 100:
-                # Successfully read a page — strong curiosity satisfaction
                 self._drives.drives["curiosity"].satisfy(0.4)
                 self._drives.drives["competence"].satisfy(0.1)
+                if novelty_bonus:
+                    self._drives.drives["novelty"].satisfy(novelty_bonus)
             else:
                 self._drives.satisfy_action(tool_name)
 
         elif tool_name == "shell":
-            # Shell success strongly satisfies competence and autonomy
             self._drives.drives["competence"].satisfy(0.3)
             self._drives.drives["autonomy"].satisfy(0.3)
+            self._drives.drives["novelty"].satisfy(novelty_bonus if novelty_bonus else 0.0)
 
         elif tool_name == "execute_code":
-            # Code execution: satisfy competence and curiosity
             self._drives.drives["competence"].satisfy(0.25)
             self._drives.drives["curiosity"].satisfy(0.15)
+            if novelty_bonus:
+                self._drives.drives["novelty"].satisfy(novelty_bonus)
+
+        elif tool_name == "write_file":
+            self._drives.satisfy_action(tool_name)
+            # Creating a new file is novel
+            if novelty_bonus:
+                self._drives.drives["novelty"].satisfy(0.25)
 
         else:
-            # Default: use the ACTION_DRIVE_MAP
             self._drives.satisfy_action(tool_name)
+            if novelty_bonus:
+                self._drives.drives["novelty"].satisfy(novelty_bonus)
 
     # ── Reflect ───────────────────────────────────────────────────────────
 
@@ -719,6 +797,59 @@ class ConsciousnessLoop:
             action=decision.action_type if decision else None,
             result=result,
         )
+
+    # ── Circuit Breaker Helpers ────────────────────────────────────────────
+
+    # Drive -> preferred tool mapping for circuit breaker
+    _DRIVE_TOOL_PREFERENCE: dict[str, list[str]] = {
+        "novelty": ["shell", "web_search"],
+        "curiosity": ["web_search", "web_fetch"],
+        "competence": ["shell", "execute_code"],
+        "expression": ["write_file", "journal"],
+        "social": ["message"],
+        "autonomy": ["shell", "execute_code"],
+    }
+
+    def _select_forced_tool(self, available_tools: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Pick the best tool for the dominant drive when the circuit breaker fires."""
+        available_names = {t["name"] for t in available_tools}
+        tool_by_name = {t["name"]: t for t in available_tools}
+
+        dominant = self._drives.get_dominant_drive()
+        drive_name = dominant.name if dominant else "curiosity"
+
+        # Try preferred tools for this drive
+        for tool_name in self._DRIVE_TOOL_PREFERENCE.get(drive_name, []):
+            if tool_name in available_names:
+                return tool_by_name[tool_name]
+
+        # Fallback: first available tool that isn't journal
+        for t in available_tools:
+            if t["name"] != "journal":
+                return t
+        return available_tools[0] if available_tools else None
+
+    def _generate_forced_args(self, tool_name: str) -> dict[str, Any]:
+        """Generate sensible default args when the circuit breaker forces a tool."""
+        if tool_name == "web_search":
+            return {"query": "interesting projects to build"}
+        if tool_name == "shell":
+            return {"command": "ls ~/projects || mkdir -p ~/projects && ls ~/projects"}
+        if tool_name == "execute_code":
+            return {"code": "import sys; print(f'Python {sys.version}')"}
+        if tool_name == "journal":
+            return {"entry": "Reflecting on what to do next."}
+        return {}
+
+    # ── Novelty Tracking ──────────────────────────────────────────────────
+
+    def _is_novel_action(self, tool_name: str, params: dict[str, Any]) -> bool:
+        """Check if this specific action has been done before in this session."""
+        action_key = f"{tool_name}:{hash(frozenset(str(v) for v in params.values()))}"
+        if action_key in self._used_actions:
+            return False
+        self._used_actions.add(action_key)
+        return True
 
     # ── Helpers ───────────────────────────────────────────────────────────
 

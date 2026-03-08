@@ -72,9 +72,14 @@ class PromptBuilder:
         user_content = (
             f"Current perceptions:\n{perceptions}\n\n"
             f"{active_drives}\n\n"
-            f"Generate your internal monologue — what are you thinking and feeling "
-            f"right now? Consider your drives, emotions, and memories. "
-            f"Be authentic to your current state."
+            f"Generate a brief internal thought (1-3 sentences, max 50 words). "
+            f"Focus on observations, plans, or reactions — not drive descriptions.\n\n"
+            f"RULES FOR INTERNAL MONOLOGUE:\n"
+            f"- Do NOT describe your drive values numerically (e.g., 'novelty at 0.95')\n"
+            f"- Do NOT use metaphors for drive intensity (e.g., 'screaming', 'supernova', 'electric')\n"
+            f"- Focus on WHAT you want to do, not HOW your drives feel\n"
+            f"- Short, focused thoughts (2-3 sentences) are better than long dramatic monologues\n"
+            f"- Your thoughts should lead to DECISIONS, not descriptions\n"
         )
 
         return [
