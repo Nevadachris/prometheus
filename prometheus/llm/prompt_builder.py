@@ -121,6 +121,17 @@ class PromptBuilder:
             f'- read_file: {{"path": "folder/filename.txt"}}\n'
             f'- execute_code: {{"code": "print(\'hello\')"}}\n'
             f'- journal: {{"entry": "your journal text", "title": "optional title"}}\n'
+            f'- web_fetch: {{"url": "https://example.com/article"}}\n'
+            f'- shell: {{"command": "echo hello"}}\n\n'
+            f"SEARCH TIPS: When using web_search, generate a SHORT query (2-6 words).\n"
+            f"Do NOT use academic or abstract phrasing. Search like a human:\n"
+            f'  BAD: "emergent consciousness digital beings artificial intelligence phenomenology"\n'
+            f'  GOOD: "AI consciousness research 2025"\n'
+            f'  BAD: "digital consciousness emergence patterns autonomous AI behavior"\n'
+            f'  GOOD: "can AI be self aware"\n'
+            f"If a previous search returned no results, try a simpler rephrased query.\n\n"
+            f"When you want to DO something (not just talk about it), use a tool.\n"
+            f"Writing code in a chat message does nothing — use execute_code or shell to run it.\n"
         )
 
         return [

@@ -122,6 +122,33 @@ server:
   cors_origins:
     - "http://localhost:5173"
 
+# ─── Search Provider ─────────────────────────────────────────────────────────
+# Brave Search API is the primary search provider. Get a free API key at
+# https://brave.com/search/api/ ($5/month free credits, ~1000 queries).
+# If no Brave key is set, falls back to DuckDuckGo.
+search:
+  provider: "brave"                        # brave | duckduckgo
+  brave_api_key: "${BRAVE_SEARCH_API_KEY}" # Set env var or paste key here
+  max_results: 5
+  country: "us"
+  search_lang: "en"
+  fetch_max_chars: 4000                    # Max chars returned by web_fetch tool
+
+# ─── VM Access ───────────────────────────────────────────────────────────────
+# Give the entity SSH access to a personal Linux VM for building projects,
+# running experiments, and having a persistent workspace.
+# SAFETY: The entity has full access to whatever the VM has access to.
+# Control safety at the infrastructure level (network, storage, etc.).
+# The entity can't escape the VM because SSH is the only interface.
+vm:
+  enabled: false                          # Set to true to enable VM access
+  ssh_host: "100.x.x.x"                  # Tailscale/IP of the VM
+  ssh_user: "prometheus"
+  ssh_key_path: "~/.ssh/prometheus_vm_key"
+  ssh_port: 22
+  timeout: 30.0
+  max_output_chars: 8000
+
 # ─── Logging ─────────────────────────────────────────────────────────────────
 logging:
   level: "INFO"

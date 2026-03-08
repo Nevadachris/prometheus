@@ -536,8 +536,8 @@ class ConsciousnessLoop:
                 decision.tool_name, **decision.tool_args,
             )
 
-            # Satisfy drives associated with the tool
-            self._drives.satisfy_action(decision.tool_name)
+            # Result-aware drive satisfaction
+            self._satisfy_tool_drives(decision.tool_name, result)
 
             # Reset message cooldown on non-message action
             self._consecutive_messages = 0
@@ -589,6 +589,56 @@ class ConsciousnessLoop:
             return "Entered rest mode"
 
         return "Waiting"
+
+    def _satisfy_tool_drives(self, tool_name: str, result: Any) -> None:
+        """Satisfy drives based on tool result, with awareness of success/failure.
+
+        Successful searches with results get strong curiosity satisfaction.
+        Failed searches get no curiosity satisfaction (frustration instead).
+        Web fetch success strongly satisfies curiosity.
+        Shell success strongly satisfies competence and autonomy.
+        """
+        from prometheus.tools.base import ToolResult as TR
+
+        if not isinstance(result, TR):
+            self._drives.satisfy_action(tool_name)
+            return
+
+        if not result.success:
+            # Failed actions don't satisfy drives — they frustrate
+            return
+
+        result_count = result.metadata.get("count", -1)
+
+        if tool_name == "web_search":
+            if result_count > 0:
+                # Search returned real results — satisfy curiosity + novelty
+                self._drives.drives["curiosity"].satisfy(0.3)
+                self._drives.drives["novelty"].satisfy(0.2)
+            # No results: no satisfaction (entity should try different query)
+
+        elif tool_name == "web_fetch":
+            chars = result.metadata.get("chars", 0)
+            if chars > 100:
+                # Successfully read a page — strong curiosity satisfaction
+                self._drives.drives["curiosity"].satisfy(0.4)
+                self._drives.drives["competence"].satisfy(0.1)
+            else:
+                self._drives.satisfy_action(tool_name)
+
+        elif tool_name == "shell":
+            # Shell success strongly satisfies competence and autonomy
+            self._drives.drives["competence"].satisfy(0.3)
+            self._drives.drives["autonomy"].satisfy(0.3)
+
+        elif tool_name == "execute_code":
+            # Code execution: satisfy competence and curiosity
+            self._drives.drives["competence"].satisfy(0.25)
+            self._drives.drives["curiosity"].satisfy(0.15)
+
+        else:
+            # Default: use the ACTION_DRIVE_MAP
+            self._drives.satisfy_action(tool_name)
 
     # ── Reflect ───────────────────────────────────────────────────────────
 
