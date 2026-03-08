@@ -217,8 +217,8 @@ class PromptBuilder:
         user_content = (
             f"You just took this action:\n{action}\n\n"
             f"The result was:\n{result}\n\n"
-            f"Reflect briefly on what happened. How do you feel about the outcome? "
-            f"What did you learn? Does this change what you want to do next?"
+            f"Reflect briefly (1-2 sentences). What did you learn? "
+            f"What will you do next? Do not describe your drives."
         )
 
         return [

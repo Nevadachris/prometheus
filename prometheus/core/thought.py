@@ -130,7 +130,7 @@ class ThoughtGenerator:
             A reflective Thought.
         """
         messages = self._prompt_builder.build_reflection_prompt(context, action, result)
-        response = await self._llm.generate(messages)
+        response = await self._llm.generate(messages, max_tokens=150)
 
         return Thought(
             content=response.content,
