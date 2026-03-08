@@ -12,6 +12,7 @@ its action threshold and the entity needs to think.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from typing import Any
@@ -175,6 +176,8 @@ class ConsciousnessLoop:
         self._tools_used_this_session: set[str] = set()
         # Failed command memory: [(command, error, tick_number)]
         self._failed_commands: list[tuple[str, str, int]] = []
+        # Successful command memory: [(command_pattern, result_hash, tick_number)]
+        self._recent_commands: list[tuple[str, str, int]] = []
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -398,6 +401,11 @@ class ConsciousnessLoop:
                 "WARNING: Recent commands FAILED:\n" + "\n".join(failure_lines)
                 + "\nDo NOT repeat failed commands. Fix the issue or try a different approach"
             )
+
+        # Inject repeated command warning
+        repeat_warning = self._get_repeated_command_warning()
+        if repeat_warning:
+            parts.append(repeat_warning)
 
         if not parts:
             parts.append("Nothing notable happening right now")
@@ -635,6 +643,15 @@ class ConsciousnessLoop:
                 # Keep only last 10 failures
                 self._failed_commands = self._failed_commands[-10:]
 
+            # Track successful commands to detect repetitive patterns
+            if result.success and decision.tool_name in ("shell", "execute_code"):
+                cmd = str(decision.tool_args.get("command", decision.tool_args.get("code", "")))
+                cmd_pattern = self._normalize_command(cmd)
+                result_hash = hashlib.md5(outcome[:500].encode()).hexdigest()[:12]
+                self._recent_commands.append((cmd_pattern, result_hash, self._tick_number))
+                # Keep only last 20 commands
+                self._recent_commands = self._recent_commands[-20:]
+
             await self._event_bus.emit("consciousness.action", {
                 "tool": decision.tool_name,
                 "success": result.success,
@@ -858,6 +875,47 @@ class ConsciousnessLoop:
         if tool_name == "journal":
             return {"entry": "Reflecting on what to do next."}
         return {}
+
+    # ── Repeated Command Detection ────────────────────────────────────────
+
+    @staticmethod
+    def _normalize_command(cmd: str) -> str:
+        """Normalize a command for duplicate detection.
+
+        Strips flags, extra whitespace, and trailing slashes so that
+        'ls -la ~/projects/' and 'ls ~/projects' match.
+        """
+        # Remove common flags (single dash + letters)
+        import re
+        normalized = re.sub(r"\s+-[a-zA-Z]+", "", cmd)
+        # Collapse whitespace and strip trailing slashes from paths
+        normalized = " ".join(normalized.split()).rstrip("/")
+        return normalized.lower()
+
+    def _get_repeated_command_warning(self) -> str | None:
+        """Check recent commands for repetitive patterns and return a warning."""
+        if len(self._recent_commands) < 2:
+            return None
+
+        # Look at last 10 commands for repeats
+        recent = self._recent_commands[-10:]
+        # Count (pattern, result_hash) occurrences
+        from collections import Counter
+        counts = Counter((pat, rh) for pat, rh, _ in recent)
+
+        warnings = []
+        for (pattern, _result_hash), count in counts.most_common(3):
+            if count >= 2:
+                warnings.append(f'  - "{pattern}" returned same output ({count} times)')
+
+        if not warnings:
+            return None
+
+        return (
+            "WARNING: You are REPEATING commands that return the same result:\n"
+            + "\n".join(warnings)
+            + "\nDo something DIFFERENT. If you know what's there, start working on it."
+        )
 
     # ── Novelty Tracking ──────────────────────────────────────────────────
 
