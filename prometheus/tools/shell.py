@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shlex
 from typing import Any
 
 from prometheus.tools.base import BaseTool, ToolResult
@@ -92,6 +93,10 @@ class ShellTool(BaseTool):
             )
 
         try:
+            # Prepend cd to home directory so each command starts in a
+            # consistent location (SSH sessions are stateless)
+            full_command = f"cd /home/{self._ssh_user} && {command}"
+
             proc = await asyncio.create_subprocess_exec(
                 "ssh",
                 "-o", "StrictHostKeyChecking=no",
@@ -100,7 +105,7 @@ class ShellTool(BaseTool):
                 "-p", str(self._ssh_port),
                 "-i", self._ssh_key_path,
                 f"{self._ssh_user}@{self._ssh_host}",
-                command,
+                "bash", "-c", shlex.quote(full_command),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -135,6 +140,12 @@ class ShellTool(BaseTool):
                 )
             else:
                 error_msg = stderr_str or f"Command exited with code {proc.returncode}"
+                # Add path hint if directory-related error
+                if "no such file or directory" in error_msg.lower() or "cd:" in error_msg.lower():
+                    error_msg += (
+                        f"\n\nHint: Each SSH command starts in /home/{self._ssh_user}. "
+                        "Use absolute paths or 'cd <dir> && <cmd>' for subdirectories."
+                    )
                 logger.warning(f"Shell command failed: {command[:80]} -> {error_msg[:100]}")
                 return ToolResult(
                     success=False,

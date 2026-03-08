@@ -1,9 +1,16 @@
 """Anthropic (Claude) LLM provider."""
 
+import asyncio
 import json
+import logging
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
+
+# Retry delays in seconds for transient API errors (429, 529)
+_RETRY_DELAYS = [2, 5, 10]
 
 from prometheus.config import LLMConfig
 from prometheus.llm.base import LLMProvider, LLMResponse, Message, MessageRole
@@ -51,9 +58,7 @@ class AnthropicProvider(LLMProvider):
         if system_message:
             payload["system"] = system_message
 
-        response = await self.client.post(self.API_URL, json=payload)
-        response.raise_for_status()
-        data = response.json()
+        data = await self._post_with_retry(payload)
 
         content = ""
         for block in data.get("content", []):
@@ -69,6 +74,37 @@ class AnthropicProvider(LLMProvider):
             },
             raw=data,
         )
+
+    async def _post_with_retry(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST to the API with retry on transient errors (429, 529)."""
+        last_exc: Exception | None = None
+        for attempt, delay in enumerate(
+            [0] + _RETRY_DELAYS,  # First attempt has no delay
+        ):
+            if delay:
+                logger.warning(
+                    "Anthropic API returned %s, retrying in %ds (attempt %d/%d)",
+                    last_exc, delay, attempt, len(_RETRY_DELAYS),
+                )
+                await asyncio.sleep(delay)
+            try:
+                response = await self.client.post(self.API_URL, json=payload)
+                if response.status_code in (429, 529):
+                    last_exc = httpx.HTTPStatusError(
+                        f"HTTP {response.status_code}",
+                        request=response.request,
+                        response=response,
+                    )
+                    continue
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in (429, 529):
+                    last_exc = e
+                    continue
+                raise
+        # All retries exhausted
+        raise last_exc  # type: ignore[misc]
 
     async def generate_structured(
         self,

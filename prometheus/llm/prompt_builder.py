@@ -131,7 +131,15 @@ class PromptBuilder:
             f'  GOOD: "can AI be self aware"\n'
             f"If a previous search returned no results, try a simpler rephrased query.\n\n"
             f"When you want to DO something (not just talk about it), use a tool.\n"
-            f"Writing code in a chat message does nothing — use execute_code or shell to run it.\n"
+            f"Writing code in a chat message does nothing — use execute_code or shell to run it.\n\n"
+            f"AFTER SEARCHING: If web_search returned results with URLs, use web_fetch to read\n"
+            f"the most interesting page. Searching alone just gives summaries — fetch the full content.\n\n"
+            f"SHELL PATHS: Each shell command starts in /home/prometheus. Use absolute paths or\n"
+            f"'cd <dir> && <cmd>' to work in subdirectories.\n\n"
+            f"PROJECT DEPTH: Before creating a new project directory, ALWAYS check what already\n"
+            f"exists with 'ls ~/projects'. Prefer deepening existing projects (add features,\n"
+            f"improve code, write tests, add documentation) over starting new ones. Creating\n"
+            f"too many shallow projects is wasteful — depth and iteration show real competence.\n"
         )
 
         return [
@@ -171,7 +179,13 @@ class PromptBuilder:
             role=MessageRole.USER,
             content=(
                 f"[Current mood: {mood}]\n\n"
-                f"{user_message}"
+                f"{user_message}\n\n"
+                f"IMPORTANT: You CANNOT use tools in your chat responses. "
+                f"Tool calls written as text (XML tags, JSON, etc.) do NOTHING.\n"
+                f"Do NOT write <tool_use>, <shell>, <name>shell</name>, or any XML/JSON tool syntax.\n"
+                f"If you want to use a tool, say what you INTEND to do in natural language. "
+                f'Example: "I\'ll check my VM" — NOT "<tool_use><shell>ls</shell></tool_use>"\n'
+                f"The tool system will handle execution automatically on your next cognitive cycle."
             ),
         ))
 
