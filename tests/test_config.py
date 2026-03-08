@@ -84,7 +84,7 @@ class TestDefaultConfig:
     def test_default_llm_config(self) -> None:
         config = LLMConfig()
         assert config.provider == "anthropic"
-        assert config.model == "claude-sonnet-4-20250514"
+        assert config.model == "claude-opus-4-20250514"
         assert config.temperature == 0.8
         assert config.max_tokens == 4096
         assert config.timeout == 30.0

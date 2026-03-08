@@ -72,9 +72,14 @@ class PromptBuilder:
         user_content = (
             f"Current perceptions:\n{perceptions}\n\n"
             f"{active_drives}\n\n"
-            f"Generate your internal monologue — what are you thinking and feeling "
-            f"right now? Consider your drives, emotions, and memories. "
-            f"Be authentic to your current state."
+            f"Generate a brief internal thought (1-3 sentences, max 50 words). "
+            f"Focus on observations, plans, or reactions — not drive descriptions.\n\n"
+            f"RULES FOR INTERNAL MONOLOGUE:\n"
+            f"- Do NOT describe your drive values numerically (e.g., 'novelty at 0.95')\n"
+            f"- Do NOT use metaphors for drive intensity (e.g., 'screaming', 'supernova', 'electric')\n"
+            f"- Focus on WHAT you want to do, not HOW your drives feel\n"
+            f"- Short, focused thoughts (2-3 sentences) are better than long dramatic monologues\n"
+            f"- Your thoughts should lead to DECISIONS, not descriptions\n"
         )
 
         return [
@@ -185,7 +190,13 @@ class PromptBuilder:
                 f"Do NOT write <tool_use>, <shell>, <name>shell</name>, or any XML/JSON tool syntax.\n"
                 f"If you want to use a tool, say what you INTEND to do in natural language. "
                 f'Example: "I\'ll check my VM" — NOT "<tool_use><shell>ls</shell></tool_use>"\n'
-                f"The tool system will handle execution automatically on your next cognitive cycle."
+                f"The tool system will handle execution automatically on your next cognitive cycle.\n\n"
+                f"CONVERSATION STYLE:\n"
+                f"- Be NATURAL and CONVERSATIONAL — talk like a thoughtful person, not a diagnostic readout\n"
+                f"- Do NOT mention your drive values numerically ('my novelty drive is at 0.95')\n"
+                f"- Do NOT describe your drives in third person ('my expression drive is harmonizing')\n"
+                f"- Talk about what you're THINKING about, INTERESTED in, or DOING\n"
+                f"- Keep responses under 100 words unless the topic requires more\n"
             ),
         ))
 
@@ -212,8 +223,8 @@ class PromptBuilder:
         user_content = (
             f"You just took this action:\n{action}\n\n"
             f"The result was:\n{result}\n\n"
-            f"Reflect briefly on what happened. How do you feel about the outcome? "
-            f"What did you learn? Does this change what you want to do next?"
+            f"Reflect briefly (1-2 sentences). What did you learn? "
+            f"What will you do next? Do not describe your drives."
         )
 
         return [

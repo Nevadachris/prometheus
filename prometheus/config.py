@@ -32,7 +32,7 @@ class LLMConfig(BaseModel):
     """LLM provider configuration."""
 
     provider: str = "anthropic"
-    model: str = "claude-sonnet-4-20250514"
+    model: str = "claude-opus-4-20250514"
     api_key: str = ""
     base_url: str | None = None
     temperature: float = 0.8

@@ -96,7 +96,7 @@ class ThoughtGenerator:
             A Thought with the generated internal monologue.
         """
         messages = self._prompt_builder.build_thought_prompt(context, perceptions)
-        response = await self._llm.generate(messages)
+        response = await self._llm.generate(messages, max_tokens=200)
 
         # Classify the thought type based on context
         thought_type = self._classify_thought(
@@ -130,7 +130,7 @@ class ThoughtGenerator:
             A reflective Thought.
         """
         messages = self._prompt_builder.build_reflection_prompt(context, action, result)
-        response = await self._llm.generate(messages)
+        response = await self._llm.generate(messages, max_tokens=150)
 
         return Thought(
             content=response.content,

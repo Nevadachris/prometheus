@@ -6,7 +6,7 @@
 llm:
   # Provider: anthropic | openai | openrouter | ollama
   provider: "anthropic"
-  model: "claude-sonnet-4-20250514"
+  model: "claude-opus-4-20250514"  # claude-opus-4-20250514 for best quality, claude-sonnet-4-20250514 for cost efficiency
   api_key: "${ANTHROPIC_API_KEY}"
 
   # For OpenAI:
