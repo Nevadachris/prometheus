@@ -634,9 +634,9 @@ class ConsciousnessLoop:
 
         if tool_name == "web_search":
             if result_count > 0:
-                # Search returned real results — satisfy curiosity + novelty
-                self._drives.drives["curiosity"].satisfy(0.3)
-                self._drives.drives["novelty"].satisfy(0.2)
+                # Partial satisfaction — encourages using web_fetch to read results
+                self._drives.drives["curiosity"].satisfy(0.15)
+                self._drives.drives["novelty"].satisfy(0.1)
             # No results: no satisfaction (entity should try different query)
 
         elif tool_name == "web_fetch":

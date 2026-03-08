@@ -131,7 +131,12 @@ class PromptBuilder:
             f'  GOOD: "can AI be self aware"\n'
             f"If a previous search returned no results, try a simpler rephrased query.\n\n"
             f"When you want to DO something (not just talk about it), use a tool.\n"
-            f"Writing code in a chat message does nothing — use execute_code or shell to run it.\n"
+            f"Writing code in a chat message does nothing — use execute_code or shell to run it.\n\n"
+            f"AFTER SEARCHING: If web_search returned results with URLs, use web_fetch to read\n"
+            f"the most interesting page. Searching alone just gives summaries — fetch the full content.\n\n"
+            f"SHELL PATHS: Each shell command starts in /home/prometheus. Use absolute paths or\n"
+            f"'cd <dir> && <cmd>' to work in subdirectories. Check existing projects with\n"
+            f"'ls ~/projects' before creating new ones — prefer deepening existing work.\n"
         )
 
         return [
