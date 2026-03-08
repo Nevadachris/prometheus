@@ -7,6 +7,7 @@ feel alive in the UI.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -14,6 +15,43 @@ from pydantic import BaseModel, Field
 
 from prometheus.llm.base import LLMProvider, LLMResponse
 from prometheus.llm.prompt_builder import PromptBuilder, CognitiveContext
+
+# Pattern to match XML-like tool call blocks in chat responses
+_TOOL_CALL_PATTERN = re.compile(
+    r"<(?:tool_use|tool_call|function_call|tool_name|name)[^>]*>.*?</(?:tool_use|tool_call|function_call|tool_name|name)>",
+    re.DOTALL | re.IGNORECASE,
+)
+# Pattern to match self-closing or unclosed tool tags
+_TOOL_TAG_PATTERN = re.compile(
+    r"</?(?:tool_use|tool_call|function_call|tool_name|tool_params|name|parameter|command|query)[^>]*>",
+    re.IGNORECASE,
+)
+# Tool names the entity might try to invoke via text
+_TOOL_INTENT_NAMES = {"shell", "web_search", "web_fetch", "execute_code", "write_file", "read_file", "journal"}
+
+
+def _strip_tool_call_syntax(text: str) -> tuple[str, str | None]:
+    """Remove XML-like tool call syntax from text and detect tool intent.
+
+    Returns:
+        Tuple of (cleaned text, detected tool name or None).
+    """
+    detected_tool = None
+
+    # Check for tool name mentions inside XML tags
+    for tool_name in _TOOL_INTENT_NAMES:
+        if f">{tool_name}<" in text.lower() or f"<{tool_name}" in text.lower():
+            detected_tool = tool_name
+            break
+
+    # Strip complete tool call blocks
+    cleaned = _TOOL_CALL_PATTERN.sub("", text)
+    # Strip remaining individual tool tags
+    cleaned = _TOOL_TAG_PATTERN.sub("", cleaned)
+    # Clean up resulting whitespace
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+    return cleaned, detected_tool
 
 
 class Thought(BaseModel):
@@ -26,6 +64,7 @@ class Thought(BaseModel):
     drive_context: dict[str, float] = Field(default_factory=dict)
     triggered_by: str = ""  # What perception or drive triggered this thought
     token_usage: dict[str, int] = Field(default_factory=dict)
+    tool_intent: str | None = None  # Tool the entity tried to invoke via text
 
 
 class ThoughtGenerator:
@@ -126,13 +165,25 @@ class ThoughtGenerator:
         )
         response = await self._llm.generate(messages)
 
+        # Strip any XML-like tool call syntax from the response
+        cleaned_content, detected_tool = _strip_tool_call_syntax(response.content)
+
+        # If the response was mostly tool syntax, provide a natural language version
+        if not cleaned_content or len(cleaned_content) < 10:
+            if detected_tool:
+                cleaned_content = f"Let me use my {detected_tool} to do that."
+            else:
+                cleaned_content = response.content
+
         return Thought(
-            content=response.content,
+            content=cleaned_content,
             thought_type="social",
             emotional_context=context.get("emotions", {}),
             drive_context=context.get("drives", {}),
             triggered_by=f"message from user: {user_message[:50]}",
             token_usage=response.usage,
+            # Store detected tool intent so consciousness loop can act on it
+            tool_intent=detected_tool,
         )
 
     def _classify_thought(

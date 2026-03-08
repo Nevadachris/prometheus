@@ -164,6 +164,8 @@ class ConsciousnessLoop:
         # Consecutive message cooldown tracking
         self._consecutive_messages: int = 0
         self._max_consecutive_messages: int = 2
+        # Tool intent detected from chat response (entity tried to invoke tool via text)
+        self._pending_tool_intent: str | None = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -476,6 +478,21 @@ class ConsciousnessLoop:
             for d in self._drives.get_active_drives()
         ]
 
+        # If the entity tried to invoke a tool via text on the previous tick,
+        # honour that intent now by biasing toward TOOL_USE
+        if self._pending_tool_intent:
+            intent_tool = self._pending_tool_intent
+            self._pending_tool_intent = None
+            tool_obj = self._tools.get(intent_tool)
+            if tool_obj:
+                return Decision(
+                    action_type=ActionType.TOOL_USE,
+                    tool_name=intent_tool,
+                    reasoning=f"Following through on intent to use {intent_tool}",
+                    drives_addressed=tool_obj.drives,
+                    confidence=0.85,
+                )
+
         # For chat responses, decide to message directly (always respond to users)
         if thought.thought_type == "social" and thought.triggered_by.startswith("message from"):
             return Decision(
@@ -575,6 +592,11 @@ class ConsciousnessLoop:
                 item_type="message",
                 importance=0.6,
             )
+
+            # If the thought detected a tool intent (entity tried to invoke a
+            # tool via text), queue it for the next tick
+            if self._current_thought and self._current_thought.tool_intent:
+                self._pending_tool_intent = self._current_thought.tool_intent
 
             return f"Sent message: {decision.message[:100]}"
 

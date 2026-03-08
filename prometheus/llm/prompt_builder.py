@@ -171,7 +171,13 @@ class PromptBuilder:
             role=MessageRole.USER,
             content=(
                 f"[Current mood: {mood}]\n\n"
-                f"{user_message}"
+                f"{user_message}\n\n"
+                f"IMPORTANT: You CANNOT use tools in your chat responses. "
+                f"Tool calls written as text (XML tags, JSON, etc.) do NOTHING.\n"
+                f"Do NOT write <tool_use>, <shell>, <name>shell</name>, or any XML/JSON tool syntax.\n"
+                f"If you want to use a tool, say what you INTEND to do in natural language. "
+                f'Example: "I\'ll check my VM" — NOT "<tool_use><shell>ls</shell></tool_use>"\n'
+                f"The tool system will handle execution automatically on your next cognitive cycle."
             ),
         ))
 
