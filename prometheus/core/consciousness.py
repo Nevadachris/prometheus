@@ -173,6 +173,8 @@ class ConsciousnessLoop:
         # Novelty tracking: remember which actions have been taken this session
         self._used_actions: set[str] = set()
         self._tools_used_this_session: set[str] = set()
+        # Failed command memory: [(command, error, tick_number)]
+        self._failed_commands: list[tuple[str, str, int]] = []
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -387,6 +389,15 @@ class ConsciousnessLoop:
         if active:
             drive_summary = ", ".join(f"{d.name}={d.value:.2f}" for d in active[:3])
             parts.append(f"Active drives: {drive_summary}")
+
+        # Inject recent failures as perception context
+        if self._failed_commands:
+            recent_failures = self._failed_commands[-3:]
+            failure_lines = [f'  - "{cmd}" -> {err}' for cmd, err, _ in recent_failures]
+            parts.append(
+                "WARNING: Recent commands FAILED:\n" + "\n".join(failure_lines)
+                + "\nDo NOT repeat failed commands. Fix the issue or try a different approach"
+            )
 
         if not parts:
             parts.append("Nothing notable happening right now")
@@ -616,6 +627,13 @@ class ConsciousnessLoop:
 
             action_desc = f"Used {decision.tool_name}"
             outcome = result.output if result.success else f"Error: {result.error}"
+
+            # Track failed commands so we don't repeat them
+            if not result.success and decision.tool_name in ("shell", "execute_code"):
+                cmd = str(decision.tool_args.get("command", decision.tool_args.get("code", "")))
+                self._failed_commands.append((cmd[:200], str(result.error)[:200], self._tick_number))
+                # Keep only last 10 failures
+                self._failed_commands = self._failed_commands[-10:]
 
             await self._event_bus.emit("consciousness.action", {
                 "tool": decision.tool_name,
