@@ -3,31 +3,37 @@
 # Environment variables can be referenced with ${VAR_NAME} syntax.
 
 # ─── LLM Provider ───────────────────────────────────────────────────────────
+# This deployment runs a LOCAL model via Ollama (free, uncapped inference).
 llm:
   # Provider: anthropic | openai | openrouter | ollama
-  provider: "anthropic"
-  model: "claude-opus-4-20250514"  # claude-opus-4-20250514 for best quality, claude-sonnet-4-20250514 for cost efficiency
-  api_key: "${ANTHROPIC_API_KEY}"
+  provider: "ollama"
+  model: "qwen3-coder:30b"           # exact tag from `ollama list`
+  base_url: "http://localhost:11434"
+  api_key: ""                         # unused by Ollama
 
-  # For OpenAI:
+  # Generation settings
+  temperature: 0.8                    # used for thoughts / chat
+  max_tokens: 4096
+  timeout: 300.0                      # local 30B cold-load + long generations need headroom
+
+  # Local-model robustness knobs (ignored by cloud providers)
+  num_ctx: 32768                      # context window — prevents silent prompt truncation
+  keep_alive: "30m"                   # keep the model resident between sparse ticks
+  decision_temperature: 0.2           # low temp for structured decisions (reliable JSON)
+  prewarm: true                       # load the model at startup so the first tick doesn't time out
+
+  # ── Cloud alternatives (swap provider/model/api_key) ──
+  # provider: "anthropic"
+  # model: "claude-opus-4-20250514"   # opus for quality, claude-sonnet-4-20250514 for cost
+  # api_key: "${ANTHROPIC_API_KEY}"
+  #
   # provider: "openai"
   # model: "gpt-4o"
   # api_key: "${OPENAI_API_KEY}"
-
-  # For OpenRouter:
+  #
   # provider: "openrouter"
   # model: "anthropic/claude-sonnet-4"
   # api_key: "${OPENROUTER_API_KEY}"
-
-  # For Ollama (local):
-  # provider: "ollama"
-  # model: "llama3.1:70b"
-  # base_url: "http://localhost:11434"
-
-  # Generation settings
-  temperature: 0.8
-  max_tokens: 4096
-  timeout: 30.0
 
 # ─── Drive System ────────────────────────────────────────────────────────────
 drives:

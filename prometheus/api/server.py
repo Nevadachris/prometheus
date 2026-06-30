@@ -95,6 +95,8 @@ class PrometheusApp:
 
         # LLM provider
         llm = create_provider(config.llm)
+        if config.llm.prewarm:
+            await self._prewarm_llm(llm)
 
         # Memory systems
         episodic = EpisodicMemory(db_path=config.memory.episodic_db_path)
@@ -141,6 +143,21 @@ class PrometheusApp:
 
         await self.consciousness.start()
         logger.info("Prometheus is alive.")
+
+    async def _prewarm_llm(self, llm: Any) -> None:
+        """Issue a tiny generation so a local model loads into VRAM before the
+        first real tick (which would otherwise risk a cold-load timeout)."""
+        from prometheus.llm.base import Message, MessageRole
+
+        try:
+            logger.info("Pre-warming LLM (%s)...", self.config.llm.model)
+            await llm.generate(
+                [Message(role=MessageRole.USER, content="ping")],
+                max_tokens=1,
+            )
+            logger.info("LLM pre-warm complete.")
+        except Exception:
+            logger.warning("LLM pre-warm failed (continuing anyway)", exc_info=True)
 
     async def _shutdown(self) -> None:
         """Stop the consciousness loop and clean up."""

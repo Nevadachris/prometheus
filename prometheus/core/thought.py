@@ -34,10 +34,80 @@ _JSON_TOOL_PATTERN = re.compile(
 )
 # Tool names the entity might try to invoke via text
 _TOOL_INTENT_NAMES = {"shell", "web_search", "web_fetch", "execute_code", "write_file", "read_file", "journal"}
+# Argument keys that, alongside a tool name, mark a blob as a tool call
+_TOOL_ARG_KEYS = ('"arguments"', '"parameters"', '"command"', '"query"', '"code"', '"url"', '"path"', '"entry"')
+
+
+def _balanced_object(text: str, start: int) -> str | None:
+    """Return the balanced ``{...}`` substring beginning at index ``start``."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+    return None
+
+
+def _looks_like_tool_json(blob: str) -> str | None:
+    """If a JSON blob looks like a tool call, return the tool name, else None."""
+    lowered = blob.lower()
+    has_arg_key = any(k in lowered for k in _TOOL_ARG_KEYS)
+    # Native {"name": "<tool>", "arguments": {...}} shape
+    if '"name"' in lowered and has_arg_key:
+        m = re.search(r'"name"\s*:\s*"([a-zA-Z_]+)"', blob)
+        if m:
+            return m.group(1)
+        return "tool"
+    # A blob that names a known tool and carries argument-like keys
+    if has_arg_key:
+        for tool_name in _TOOL_INTENT_NAMES:
+            if f'"{tool_name}"' in lowered:
+                return tool_name
+    return None
+
+
+def _strip_balanced_tool_json(text: str) -> tuple[str, str | None]:
+    """Remove balanced JSON objects that look like tool calls; detect tool name.
+
+    Handles nested ``arguments`` objects (which a flat regex cannot), covering the
+    native tool-call JSON that local models like Qwen3-Coder emit.
+    """
+    detected: str | None = None
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "{":
+            blob = _balanced_object(text, i)
+            if blob is not None:
+                tool = _looks_like_tool_json(blob)
+                if tool:
+                    detected = detected or tool
+                    i += len(blob)
+                    continue
+        out.append(text[i])
+        i += 1
+    return "".join(out), detected
 
 
 def _strip_tool_call_syntax(text: str) -> tuple[str, str | None]:
-    """Remove XML-like tool call syntax from text and detect tool intent.
+    """Remove XML-like and JSON tool call syntax from text and detect tool intent.
 
     Returns:
         Tuple of (cleaned text, detected tool name or None).
@@ -54,7 +124,13 @@ def _strip_tool_call_syntax(text: str) -> tuple[str, str | None]:
     cleaned = _TOOL_CALL_PATTERN.sub("", text)
     # Strip remaining individual tool tags
     cleaned = _TOOL_TAG_PATTERN.sub("", cleaned)
-    # Strip bare JSON tool invocations
+    # Strip balanced native tool-call JSON ({"name":..., "arguments":{...}}),
+    # which also detects the tool name — do this before the whitelist regex so
+    # the detected intent isn't lost to the regex consuming the blob first.
+    cleaned, json_tool = _strip_balanced_tool_json(cleaned)
+    if json_tool and not detected_tool:
+        detected_tool = json_tool
+    # Strip any remaining bare JSON tool invocations (fixed whitelist, fast path)
     cleaned = _JSON_TOOL_PATTERN.sub("", cleaned)
     # Clean up resulting whitespace
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()

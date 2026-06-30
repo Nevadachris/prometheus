@@ -96,6 +96,11 @@ class EventLogger:
         thought: str | None = None,
         action: str | None = None,
         result: str | None = None,
+        trigger: str | None = None,
+        decision: dict[str, Any] | None = None,
+        parse_path: str | None = None,
+        forced: bool | None = None,
+        drives: dict[str, float] | None = None,
     ) -> None:
         """Convenience method for logging a consciousness loop tick.
 
@@ -105,6 +110,11 @@ class EventLogger:
             thought: Internal monologue for this tick.
             action: Action taken (if any).
             result: Result of action (if any).
+            trigger: What triggered the tick (message / drive / idle).
+            decision: Full decision record (action, tool, args, reasoning, raw output).
+            parse_path: How the decision was produced (structured / fallback / forced / ...).
+            forced: Whether the circuit breaker forced this action.
+            drives: Current drive levels.
         """
         await self.log(
             event_type="consciousness.tick",
@@ -113,8 +123,13 @@ class EventLogger:
                 "thought": thought,
                 "action": action,
                 "result": result,
+                "decision": decision,
+                "parse_path": parse_path,
+                "circuit_breaker_forced": forced,
+                "drives": drives,
             },
             state_after=state,
+            trigger=trigger,
         )
 
     async def log_drive_event(

@@ -140,7 +140,10 @@ class ConsciousnessLoop:
         self._llm = llm
         self._prompt_builder = PromptBuilder()
         self._thought_generator = ThoughtGenerator(llm, self._prompt_builder)
-        self._decision_engine = DecisionEngine(llm, self._prompt_builder)
+        self._decision_engine = DecisionEngine(
+            llm, self._prompt_builder,
+            decision_temperature=config.llm.decision_temperature,
+        )
 
         # Tool system
         self._tools = tool_registry or ToolRegistry()
@@ -308,6 +311,9 @@ class ConsciousnessLoop:
         # 7. REFLECT
         if decision and action_result:
             await self._reflect(decision, action_result)
+
+        # Per-tick diagnostic line for live monitoring of overnight runs
+        self._log_tick_summary(perceptions, thought, decision, action_result)
 
         # 8. BROADCAST
         state = self.get_state()
@@ -550,6 +556,7 @@ class ConsciousnessLoop:
                     reasoning=f"Circuit breaker: {self._ticks_since_action} ticks without action",
                     drives_addressed=forced_tool.get("drives", []),
                     confidence=0.8,
+                    parse_path="circuit_breaker_forced",
                 )
 
         # If the entity tried to invoke a tool via text on the previous tick,
@@ -565,6 +572,7 @@ class ConsciousnessLoop:
                     reasoning=f"Following through on intent to use {intent_tool}",
                     drives_addressed=tool_obj.drives,
                     confidence=0.85,
+                    parse_path="intent_followup",
                 )
 
         # For chat responses, decide to message directly (always respond to users)
@@ -575,6 +583,7 @@ class ConsciousnessLoop:
                 reasoning="Responding to user message",
                 drives_addressed=["social"],
                 confidence=0.9,
+                parse_path="chat_response",
             )
 
         # If no drives are strongly active, use heuristic (no LLM call)
@@ -584,6 +593,8 @@ class ConsciousnessLoop:
                 available_tools,
                 self._emotions.get_dict(),
             )
+            if not decision.parse_path:
+                decision.parse_path = "heuristic"
         else:
             # Full LLM-based decision
             decision = await self._decision_engine.decide(
@@ -608,12 +619,14 @@ class ConsciousnessLoop:
                     reasoning="Redirecting from message to tool use (cooldown active)",
                     drives_addressed=best_tool.get("drives", []),
                     confidence=0.6,
+                    parse_path="cooldown_redirect",
                 )
             else:
                 decision = Decision(
                     action_type=ActionType.WAIT,
                     reasoning="Message cooldown active, waiting",
                     confidence=0.5,
+                    parse_path="cooldown_wait",
                 )
 
         return decision
@@ -824,14 +837,78 @@ class ConsciousnessLoop:
         decision: Decision | None,
         result: str | None,
     ) -> None:
-        """Log the tick for ML training data."""
+        """Log the tick for ML training data and behavioral diagnosis."""
+        decision_data: dict[str, Any] | None = None
+        if decision is not None:
+            decision_data = {
+                "action_type": decision.action_type,
+                "tool_name": decision.tool_name,
+                "tool_args": decision.tool_args,
+                "reasoning": decision.reasoning,
+                "confidence": decision.confidence,
+                "parse_path": decision.parse_path,
+                "raw_output": decision.raw_output,
+            }
         await self._event_logger.log_tick(
             tick_number=self._tick_number,
             state=self.get_state().model_dump(),
             thought=thought.content if thought else None,
             action=decision.action_type if decision else None,
             result=result,
+            trigger=perceptions.trigger,
+            decision=decision_data,
+            parse_path=decision.parse_path if decision else None,
+            forced=(decision.parse_path == "circuit_breaker_forced") if decision else None,
+            drives=self._drives.get_state(),
         )
+
+    def _log_tick_summary(
+        self,
+        perceptions: Perception,
+        thought: Thought | None,
+        decision: Decision | None,
+        action_result: str | None,
+    ) -> None:
+        """Emit a concise, greppable INFO line summarizing this tick.
+
+        This is the live diagnostic view of an overnight run: trigger, current
+        drive levels, the action taken, how the decision was produced
+        (structured / fallback / heuristic / circuit-breaker-forced), and short
+        thought/result snippets. Full raw decision output goes to the event log
+        and to DEBUG.
+        """
+        drive_str = " ".join(
+            f"{name}={value:.2f}" for name, value in self._drives.get_state().items()
+        )
+
+        if decision is None:
+            logger.info(
+                "[tick %d] trigger=%s | drives: %s | idle (no decision)",
+                self._tick_number, perceptions.trigger, drive_str,
+            )
+            return
+
+        forced = decision.parse_path == "circuit_breaker_forced"
+        thought_snip = thought.content[:80].replace("\n", " ") if thought else "-"
+        result_snip = action_result[:80].replace("\n", " ") if action_result else "-"
+
+        logger.info(
+            "[tick %d] trigger=%s | drives: %s | action=%s tool=%s parse=%s%s | thought=%r | result=%r",
+            self._tick_number,
+            perceptions.trigger,
+            drive_str,
+            decision.action_type,
+            decision.tool_name or "-",
+            decision.parse_path or "?",
+            " FORCED" if forced else "",
+            thought_snip,
+            result_snip,
+        )
+        if decision.raw_output:
+            logger.debug(
+                "[tick %d] raw decision output: %s",
+                self._tick_number, decision.raw_output,
+            )
 
     # ── Circuit Breaker Helpers ────────────────────────────────────────────
 
