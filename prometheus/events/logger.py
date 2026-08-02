@@ -102,6 +102,8 @@ class EventLogger:
         forced: bool | None = None,
         drives: dict[str, float] | None = None,
         goal_id: str | None = None,
+        tool_name: str | None = None,
+        tool_success: bool | None = None,
     ) -> None:
         """Convenience method for logging a consciousness loop tick.
 
@@ -118,6 +120,12 @@ class EventLogger:
             drives: Current drive levels.
             goal_id: The goal this tick's decision served (None when no goal
                 was selectable).
+            tool_name: The tool this tick executed, if any.
+            tool_success: Whether that tool succeeded. None for ticks that ran
+                no tool. Recorded explicitly so tool failure rates are a field
+                rather than a guess made by string-matching the result prose
+                (`prometheus analyze` falls back to that only for logs written
+                before this field existed).
         """
         await self.log(
             event_type="consciousness.tick",
@@ -131,6 +139,8 @@ class EventLogger:
                 "circuit_breaker_forced": forced,
                 "drives": drives,
                 "goal_id": goal_id,
+                "tool_name": tool_name,
+                "tool_success": tool_success,
             },
             state_after=state,
             trigger=trigger,

@@ -209,28 +209,43 @@ set -euo pipefail
 ROOT=/opt/prometheus
 LOG="$ROOT/logs/events.jsonl"
 STOP="$ROOT/data/STOP"
+ANALYZE="$ROOT/venv/bin/prometheus"           # the entity's own venv
 
 [[ -e "$STOP" ]] && exit 0                       # already stopped
 
 # 1. Heartbeat: the log must have been written to in the last 10 minutes.
+#    Deliberately dependency-free — this check has to work even if the
+#    package is broken, which is one of the things it is watching for.
 if [[ ! -f "$LOG" ]] || (( $(date +%s) - $(stat -c %Y "$LOG") > 600 )); then
     echo "watchdog: event log stale ($(date -Is))" > "$STOP"
     exit 0
 fi
 
-# 2. Anomaly rate: too many tool actions in the recent log means something is loose.
-ACTIONS=$(tail -n 20000 "$LOG" \
-    | grep -c '"event_type": *"consciousness.tick".*"action": *"tool_use"' || true)
-if (( ACTIONS > 200 )); then
-    echo "watchdog: $ACTIONS tool actions in the recent log ($(date -Is))" > "$STOP"
+# 2. Anomaly rate: same computations the run reports use, over a 30-minute
+#    window. `prometheus analyze` reads the log only — no config, no network,
+#    no contact with the running process.
+STATS=$("$ANALYZE" analyze "$LOG" --since 30m --json)
+ACTIONS=$(jq -r '.tools.total_uses'                <<<"$STATS")
+FAILS=$(  jq -r '.tools.failure_rate     // 0'     <<<"$STATS")
+FORCED=$( jq -r '.decisions.forced_action_rate // 0' <<<"$STATS")
+
+if (( ACTIONS > 120 )); then
+    echo "watchdog: $ACTIONS tool actions in 30m ($(date -Is))" > "$STOP"
+elif awk "BEGIN{exit !($FAILS > 0.8 && $ACTIONS > 20)}"; then
+    echo "watchdog: tool failure rate $FAILS over $ACTIONS actions ($(date -Is))" > "$STOP"
+elif awk "BEGIN{exit !($FORCED > 0.9 && $ACTIONS > 20)}"; then
+    echo "watchdog: forced-action rate $FORCED — the entity is not choosing ($(date -Is))" > "$STOP"
 fi
 ```
 
-Two notes on this script. It is deliberately crude: the watchdog's job is to
-be dumb, dependency-free and always correct about "is it alive". Phase 6 adds
-`prometheus analyze`, an importable module the watchdog can call instead of
-grepping, so the anomaly checks and the paper statistics share one
-implementation — replace the `grep` above with it once it exists.
+Three notes on this script. The heartbeat check stays crude on purpose: its
+job is to be dumb, dependency-free and always correct about "is it alive". The
+anomaly checks call `prometheus analyze` (`prometheus/analysis.py`), so the
+brake fires on the same definition of "too busy", "mostly failing" and "not
+actually choosing" that the run reports and the observation papers use — one
+implementation, not two that can disagree. And the thresholds above are
+starting points: run `prometheus analyze logs/events.jsonl` after a normal
+night and set them from what that run actually did.
 
 Whatever the watchdog writes into `data/STOP` is recorded verbatim in the
 `safety.kill_file` event, so the log says *why* the entity stopped.
@@ -407,5 +422,11 @@ journalctl -u prometheus -f | grep -E '\[safety\]|\[net\]'
 curl -s localhost:8000/api/safety | jq
 ```
 
-After a run: keep the events file. It is the run's only evidence, and Phase 6's
-`prometheus analyze` turns it into the run's statistics.
+After a run: keep the events file. It is the run's only evidence, and
+`prometheus analyze` turns it into the run's statistics:
+
+```bash
+prometheus analyze logs/events.jsonl            # the run report
+prometheus analyze logs/events.jsonl --json     # the same numbers, machine-readable
+prometheus analyze logs/events.jsonl --since 2h # just the last two hours
+```

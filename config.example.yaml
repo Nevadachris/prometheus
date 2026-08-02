@@ -144,6 +144,10 @@ consciousness:
   min_tick_rate: 1.0         # Fastest tick rate (high arousal / messages waiting)
   max_tick_rate: 30.0        # Slowest tick rate (resting) — the effective idle cadence
   llm_call_threshold: 0.5   # Drive level that triggers LLM thinking
+  chat_history_turns: 20     # Turns of conversation kept and sent with each chat
+                             # reply (20 ≈ 10 exchanges). The transcript rides in
+                             # the self-state snapshot, so a conversation survives
+                             # a restart. 0 = no history (stateless replies).
 
 # ─── Identity ───────────────────────────────────────────────────────────────
 identity:

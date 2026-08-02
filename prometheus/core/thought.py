@@ -235,22 +235,26 @@ class ThoughtGenerator:
         context: CognitiveContext,
         user_message: str,
         conversation_history: list[dict[str, str]] | None = None,
+        max_history_turns: int | None = None,
     ) -> Thought:
         """Generate a response to a human chat message.
 
         The response is influenced by the entity's current emotional state,
-        drives, and personality.
+        drives, personality, and what was already said in this conversation.
 
         Args:
             context: Full cognitive state.
             user_message: The human's message.
-            conversation_history: Recent conversation exchanges.
+            conversation_history: Earlier turns of the conversation, oldest
+                first, excluding `user_message` itself.
+            max_history_turns: Optional cap on how many of those turns reach
+                the prompt. None sends all of them.
 
         Returns:
             A Thought containing the response.
         """
         messages = self._prompt_builder.build_chat_response_prompt(
-            context, user_message, conversation_history,
+            context, user_message, conversation_history, max_history_turns,
         )
         response = await self._llm.generate(messages)
 

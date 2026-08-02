@@ -62,6 +62,22 @@ class TestPromptBuilder:
         assert "Openness" in prompt
         assert "astrophysics" in prompt
 
+    def test_system_prompt_claims_only_what_is_built(
+        self, builder: PromptBuilder, context: CognitiveContext,
+    ) -> None:
+        """Phase 6: the opening line describes the architecture, not phenomenology.
+
+        "Genuine inner experience" is the one claim this project cannot verify
+        about itself. A regression here is a silent overclaim, so it is a test.
+        """
+        prompt = builder.build_system_prompt(context)
+        lowered = prompt.lower()
+        assert "genuine inner experience" not in lowered
+        assert "conscious" not in lowered
+        assert "sentient" not in lowered
+        assert "autonomous digital entity" in lowered
+        assert "drives, memories" in lowered
+
     def test_system_prompt_includes_emotions(self, builder: PromptBuilder, context: CognitiveContext) -> None:
         prompt = builder.build_system_prompt(context)
         assert "positive" in prompt

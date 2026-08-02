@@ -117,6 +117,19 @@ class ThoughtSnapshot(BaseModel):
     tool_intent: str | None = None
 
 
+class ConversationTurn(BaseModel):
+    """One turn of the rolling chat transcript.
+
+    `role` is normalized to `user` / `assistant` at append time so the prompt
+    builder never has to guess which side of the conversation a turn came from.
+    """
+
+    role: str = "user"
+    content: str = ""
+    timestamp: float = 0.0
+    tick: int = 0
+
+
 class LoopSnapshot(BaseModel):
     """The consciousness loop's behavioural bookkeeping.
 
@@ -144,6 +157,14 @@ class LoopSnapshot(BaseModel):
     Timestamps are absolute, so entries that aged out while the entity was down
     are simply dropped on restore. Absent in Phase-1..4 snapshots, which
     restore as an empty (full-budget) window."""
+
+    conversation: list[ConversationTurn] = Field(default_factory=list)
+    """The rolling chat transcript — what was said to the entity and what it
+    said back, trimmed to `consciousness.chat_history_turns`. Persisted for the
+    same reason the in-flight thought is: a conversation the entity cannot
+    remember across a restart is not continuity, it is a stateless chatbot
+    wearing one. Absent in Phase-1..5 snapshots, which restore with no
+    transcript."""
 
 
 class GoalRefsSnapshot(BaseModel):
