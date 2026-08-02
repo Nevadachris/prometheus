@@ -217,7 +217,9 @@ async def list_goals(request: Request, status: str = "") -> dict[str, Any]:
 
     goals = goals_system.store.list_goals(status or None)
     return {
-        "goals": [g.summary_dict() for g in goals],
+        # The display shape, not the event shape: the Goals panel needs the
+        # goal's content and its valence series, not just counters.
+        "goals": [g.panel_dict() for g in goals],
         "count": len(goals),
         "active_goal_id": goals_system.active_goal_id,
         "review_mode": prometheus.config.goals.review_mode,

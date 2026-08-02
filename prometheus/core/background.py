@@ -907,8 +907,19 @@ class BackgroundCognition:
                         "reasoning": reasoning,
                     },
                 )
+            # The feed shows identity changes with the evidence attached: a
+            # mutation without the episodes that motivated it is exactly the
+            # unauditable self-revision Hard Constraint 5 forbids.
             await self._emit_bus(f"identity.{kind}", {
-                "field": field, "detail": detail, "after": _jsonable(after),
+                "kind": kind,
+                "field": field,
+                "detail": detail,
+                "before": _jsonable(before),
+                "after": _jsonable(after),
+                "episode_ids": list(episode_ids[:5]),
+                "episode_count": len(episode_ids),
+                "cycle": self._cycle_number,
+                "timestamp": time.time(),
             })
         except Exception:
             logger.exception("[identity] failed to emit %s event", kind)
@@ -1135,11 +1146,75 @@ class BackgroundCognition:
                     subtype, reason=reason, data=data or {},
                 )
             if subtype != "cycle":
-                await self._emit_bus(f"background.{subtype}", {
-                    "cycle": self._cycle_number, "reason": reason,
-                })
+                await self._emit_bus(
+                    f"background.{subtype}", self._bus_payload(subtype, reason, data or {}),
+                )
         except Exception:
             logger.exception("[background] failed to emit background.%s", subtype)
+
+    def _bus_payload(
+        self, subtype: str, reason: str, data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """A compact version of a background event for the live feed.
+
+        The JSONL event stays the full record (inputs, outputs, every episode
+        it read). The bus carries only what the Observer's Background Mind feed
+        renders — enough that a watcher can see what the second loop just did
+        without the panel having to go re-fetch it.
+        """
+        outputs = data.get("outputs")
+        outputs = outputs if isinstance(outputs, dict) else {}
+        inputs = data.get("inputs")
+        inputs = inputs if isinstance(inputs, dict) else {}
+
+        payload: dict[str, Any] = {
+            "cycle": self._cycle_number,
+            "reason": reason,
+            "origin": data.get("origin", reason),
+            "timestamp": time.time(),
+        }
+
+        if subtype == "dream":
+            payload.update({
+                "content": str(outputs.get("content", ""))[:400],
+                "themes": outputs.get("themes", []),
+                "insights": outputs.get("insights", []),
+                "emotional_tone": outputs.get("emotional_tone", ""),
+                "episode_id": outputs.get("episode_id"),
+            })
+        elif subtype == "consolidation":
+            concepts = outputs.get("concepts") or []
+            payload.update({
+                "concepts_added": outputs.get("concepts_added", 0),
+                "relations_added": outputs.get("relations_added", 0),
+                "concept_names": [
+                    str(c.get("name", "")) for c in concepts[:6] if isinstance(c, dict)
+                ],
+                "episode_count": inputs.get("episode_count", 0),
+            })
+        elif subtype == "summary":
+            payload.update({
+                "summary": str(outputs.get("summary", ""))[:400],
+                "themes": outputs.get("themes", []),
+                "episode_count": inputs.get("episode_count", 0),
+                "episode_id": outputs.get("episode_id"),
+            })
+        elif subtype == "identity_reflection":
+            mutations = outputs.get("mutations") or []
+            payload.update({
+                "mutation_count": len(mutations),
+                "kinds": [
+                    str(m.get("kind", "")) for m in mutations if isinstance(m, dict)
+                ],
+                "reasoning": str(outputs.get("reasoning", ""))[:300],
+            })
+        elif subtype == "phase_failed":
+            payload.update({
+                "phase": data.get("phase", reason),
+                "error": str(data.get("error", ""))[:200],
+            })
+
+        return payload
 
     async def _emit_bus(self, event: str, data: dict[str, Any]) -> None:
         """Emit to the event bus if one is attached. Never raises."""

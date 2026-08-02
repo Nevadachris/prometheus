@@ -81,12 +81,49 @@ class ConnectionManager:
         async def on_action(event: str, data: dict[str, Any]) -> None:
             await self.broadcast({"type": "action", "data": data})
 
+        # The goal layer and the background mind stream too, so the Observer's
+        # Goals panel and Background Mind feed are live rather than polled.
+        # Each carries the emitting event name, because the subtype (`spawned`
+        # vs `status_changed`, `dream` vs `identity_reflection`) is the thing
+        # the panel renders differently.
+        async def on_goal(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({
+                "type": "goal",
+                "data": {**(data or {}), "event": event,
+                         "subtype": event.split(".", 1)[-1]},
+            })
+
+        async def on_background(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({
+                "type": "background",
+                "data": {**(data or {}), "event": event,
+                         "subtype": event.split(".", 1)[-1]},
+            })
+
+        async def on_identity(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({
+                "type": "identity",
+                "data": {**(data or {}), "event": event,
+                         "subtype": event.split(".", 1)[-1]},
+            })
+
+        async def on_safety(event: str, data: dict[str, Any]) -> None:
+            await self.broadcast({
+                "type": "safety",
+                "data": {**(data or {}), "event": event,
+                         "subtype": event.split(".", 1)[-1]},
+            })
+
         await event_bus.on("tick", on_tick)
         await event_bus.on("consciousness.thought", on_thought)
         await event_bus.on("consciousness.dream", on_dream)
         await event_bus.on("drive.threshold_crossed", on_drive_crossed)
         await event_bus.on("consciousness.message", on_message)
         await event_bus.on("consciousness.action", on_action)
+        await event_bus.on("goal.*", on_goal)
+        await event_bus.on("background.*", on_background)
+        await event_bus.on("identity.*", on_identity)
+        await event_bus.on("safety.*", on_safety)
 
 
 # Global connection manager
@@ -103,6 +140,10 @@ async def consciousness_stream(websocket: WebSocket) -> None:
     - Thought events
     - Dream events
     - Chat responses
+    - Goal events (spawned / selected / progress / status_changed)
+    - Background-mind events (dream / consolidation / summary /
+      identity_reflection / phase_failed) and identity mutations
+    - Safety-rail events (rate_limited / kill_file)
 
     Receives:
     - Chat messages: {"type": "chat", "content": "..."}
