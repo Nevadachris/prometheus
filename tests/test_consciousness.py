@@ -224,8 +224,12 @@ class TestConsciousnessLoop:
     """Tests for the main consciousness loop."""
 
     @pytest.fixture
-    def config(self) -> PrometheusConfig:
-        return PrometheusConfig()
+    def config(self, tmp_path: Path) -> PrometheusConfig:
+        config = PrometheusConfig()
+        # Keep self-state snapshots inside the test's tmp dir so loop tests
+        # never touch (or restore from) a real data/self_state.json.
+        config.persistence.path = str(tmp_path / "self_state.json")
+        return config
 
     @pytest.fixture
     def llm(self) -> MockLLMProvider:

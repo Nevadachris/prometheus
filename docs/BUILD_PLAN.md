@@ -55,8 +55,10 @@ reflect the repo as of the most recent completed phase:
    STATUS: partially built. Thoughts enter working memory and shape decisions.
 2. **Temporal continuity** — persistent memory plus a self-narrative that
    connects past to present across sessions.
-   STATUS: missing. Nothing but the episode DB survives a restart; identity
-   never mutates.
+   STATUS: half-built. Drives, emotions, identity (narrative included),
+   working memory and the tick counter now survive a restart via atomic
+   SelfState snapshots. But identity still never mutates, so the narrative
+   that persists is the one it booted with.
 3. **Valenced experience** — things matter to it; outcomes have stakes that
    change future behavior.
    STATUS: half-built. A PAD emotional model runs and colors prompts, but
@@ -71,7 +73,7 @@ many — decide in favor of (a) the four signatures, then (b) containment (see
 Hard Constraints), in that order. Record every nontrivial judgment call in
 `docs/DECISIONS.md` with one paragraph of reasoning.
 
-## Baseline audit (pre-Phase-1, commit `<BASELINE_COMMIT>`) — verified, historical
+## Baseline audit (pre-Phase-1, commit `53567e2c55ace044bdf3fd10582476cc16910e22`) — verified, historical
 
 This section describes the repo BEFORE Phase 1 began. It is a snapshot, not
 living state: wherever it conflicts with phase [STATUS] tags, state deltas,
@@ -150,7 +152,7 @@ must get the same observability treatment. Never regress it.
 
 ## Build phases — in order; commit at least once per phase; tests green before advancing
 
-### Phase 1 — Persist the self [STATUS: NOT STARTED]
+### Phase 1 — Persist the self [STATUS: COMPLETE]
 
 Implement a `SelfState` snapshot: drive values and satisfaction timestamps,
 full emotional state, full identity self-model (including relationships),
@@ -166,7 +168,23 @@ field for future migrations. Emit snapshot/restore events to the JSONL log.
   tests.
 - Hard Constraints re-read; no violations.
 
-**State delta:** _(appended by the completing session — ≤5 lines)_
+**State delta:**
+- `prometheus/core/self_state.py`: `SelfStateSnapshot` (schema_version 1) +
+  `SelfStateStore` (atomic temp-file/fsync/rename) + `capture_self_state` /
+  `restore_self_state`; `RISKY_TOOLS` lives here too.
+- `ConsciousnessLoop` gained `restore_self_state()` (called from `start()`,
+  before the clock) and `snapshot_self_state(reason=...)`, fired on shutdown,
+  every `persistence.snapshot_interval_ticks` ticks, and before risky tools.
+- Restores entity-owned state only (drive values/timestamps, emotions,
+  identity + relationships, working memory, tick counter, loop bookkeeping,
+  goal refs); drive tuning, emotion baselines and `identity.name` stay
+  config-owned — see `docs/DECISIONS.md`.
+- New config block `persistence` (enabled / path / snapshot_interval_ticks /
+  snapshot_before_risky_ops / fresh_start); JSONL events `self_state.snapshot`,
+  `.restored`, `.restore_failed`, `.snapshot_failed`, `.fresh_start`.
+- `tests/test_self_state.py` (44 tests incl. a real `kill -9` subprocess
+  restart); suite is 439 green. Fixed in passing: `GET /api/memories?query=`
+  passed `n_results` to a `limit` parameter.
 
 ### Phase 2 — Give wanting an object (the goal layer) [STATUS: NOT STARTED]
 

@@ -144,6 +144,34 @@ class IdentityConfig(BaseModel):
     neuroticism: float = 0.3
 
 
+class PersistenceConfig(BaseModel):
+    """Self-state persistence configuration.
+
+    The self-state snapshot is what makes the entity survive its own restarts:
+    drive levels, emotional state, identity, working memory, the tick counter
+    and (from Phase 2 on) goal references.
+    """
+
+    enabled: bool = True
+    """Whether self-state is snapshotted to disk and restored on boot."""
+
+    path: str = "data/self_state.json"
+    """Snapshot file. Written atomically (temp file + rename)."""
+
+    snapshot_interval_ticks: int = 12
+    """Snapshot every N consciousness ticks. 0 disables interval snapshots
+    (shutdown and risky-operation snapshots still happen)."""
+
+    snapshot_before_risky_ops: bool = True
+    """Snapshot immediately before tools that can hang, crash the process, or
+    change the world (see `RISKY_TOOLS`), so a hard kill loses at most the
+    action itself."""
+
+    fresh_start: bool = False
+    """Ignore any existing snapshot and boot with a clean self. The existing
+    snapshot is preserved on disk under a `.superseded-<timestamp>` name."""
+
+
 class ServerConfig(BaseModel):
     """API server configuration."""
 
@@ -192,6 +220,7 @@ class PrometheusConfig(BaseModel):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     consciousness: ConsciousnessConfig = Field(default_factory=ConsciousnessConfig)
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
+    persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)

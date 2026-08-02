@@ -159,6 +159,33 @@ class EventLogger:
             entity_id=entity_id,
         )
 
+    async def log_self_state_event(
+        self,
+        subtype: str,
+        reason: str,
+        data: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log a self-state persistence event.
+
+        Every snapshot, restore, and failure to do either is an auditable
+        event: continuity is a claim the log has to be able to back up.
+
+        Args:
+            subtype: E.g. "snapshot", "restored", "restore_failed",
+                "snapshot_failed", "fresh_start".
+            reason: Provenance — why it happened (interval / shutdown /
+                risky_op / manual / no_snapshot / corrupt_snapshot / ...).
+            data: Event-specific payload (paths, counts, before/after values).
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"self_state.{subtype}",
+            data={"reason": reason, **(data or {})},
+            trigger=reason,
+            entity_id=entity_id,
+        )
+
     async def close(self) -> None:
         """Close the log file."""
         if self._file and not self._file.closed:

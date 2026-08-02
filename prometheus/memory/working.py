@@ -8,7 +8,7 @@ forcing the system to focus on what matters most.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Iterable
 
 from pydantic import BaseModel, Field
 
@@ -166,6 +166,32 @@ class WorkingMemory:
     def contains(self, content: str) -> bool:
         """Check if working memory contains an item with the given content."""
         return any(item.content == content for item in self._items)
+
+    def snapshot_items(self) -> list[WorkingMemoryItem]:
+        """Get deep copies of all items for persistence.
+
+        Returns:
+            All items, most recent first, detached from this instance.
+        """
+        return [item.model_copy(deep=True) for item in self.get_recent()]
+
+    def restore(self, items: Iterable[WorkingMemoryItem]) -> int:
+        """Replace the contents of working memory with persisted items.
+
+        If more items are supplied than capacity allows (e.g. the snapshot was
+        taken under a larger configured capacity), the highest-priority items
+        are kept — the same rule eviction uses.
+
+        Args:
+            items: Items to restore.
+
+        Returns:
+            The number of items actually held after the restore.
+        """
+        restored = [item.model_copy(deep=True) for item in items]
+        restored.sort(key=lambda x: x.priority, reverse=True)
+        self._items = restored[: self._capacity]
+        return len(self._items)
 
     def clear(self) -> list[WorkingMemoryItem]:
         """Clear all items from working memory.

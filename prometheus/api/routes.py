@@ -162,7 +162,7 @@ async def get_memories(
 
     episodic = prometheus.consciousness._episodic
     if query:
-        memories = await episodic.retrieve(query, n_results=limit)
+        memories = await episodic.retrieve(query, limit=limit)
     else:
         memories = await episodic.retrieve_recent(limit=limit)
 
