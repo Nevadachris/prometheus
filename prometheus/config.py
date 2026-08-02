@@ -144,6 +144,66 @@ class IdentityConfig(BaseModel):
     neuroticism: float = 0.3
 
 
+class GoalsConfig(BaseModel):
+    """Goal system configuration — the intentionality layer.
+
+    Goals give wanting an object: drives select goals, goals generate actions,
+    and memory retrieval keys on the active goal. Goal records live in their
+    own SQLite store; the self-state snapshot carries only references.
+    """
+
+    db_path: str = "data/goals.db"
+    """SQLite database holding all goal records."""
+
+    max_active_goals: int = 3
+    """High novelty may spawn a new goal only while the number of ACTIVE goals
+    is below this."""
+
+    review_mode: bool = False
+    """When true, newly spawned goals start PENDING and only enter selection
+    after being approved via `POST /api/goals/{id}/approve`."""
+
+    spawn_cooldown_ticks: int = 20
+    """Minimum ticks between goal spawns, so a high-novelty stretch cannot
+    fill every goal slot in consecutive ticks."""
+
+    staleness_weight: float = 0.3
+    """How strongly not-recently-selected goals are boosted during selection.
+    0 disables staleness rotation."""
+
+    staleness_horizon_ticks: int = 24
+    """Ticks of neglect at which the staleness boost saturates."""
+
+    valence_gain: float = 2.0
+    """How strongly recent outcome valence scales a goal's selection weight.
+    Recent valence averages roughly ±0.2, so a gain of 2.0 moves the selection
+    factor within about [0.6, 1.4]."""
+
+    valence_window: int = 5
+    """How many recent valence entries count toward selection weight and the
+    frustration-pause check. Older frustration fades."""
+
+    pause_valence_threshold: float = -0.1
+    """A goal whose mean recent valence drops to or below this is paused —
+    sustained frustration takes it out of rotation."""
+
+    min_valence_entries_to_pause: int = 3
+    """Frustration-pause requires at least this many recent valence entries,
+    so one bad outcome cannot pause a goal."""
+
+    pause_cooldown_ticks: int = 30
+    """A frustration-paused goal becomes eligible again after this many ticks
+    (its stale frustration has decayed out of the valence window by then)."""
+
+    max_pauses_before_abandon: int = 3
+    """A goal frustration-paused this many times is abandoned instead of
+    re-activated — repeated failure eventually ends pursuit."""
+
+    competence_deepen_boost: float = 1.5
+    """Selection multiplier applied to the most-invested active goal while the
+    competence drive is active — high competence deepens rather than wanders."""
+
+
 class PersistenceConfig(BaseModel):
     """Self-state persistence configuration.
 
@@ -220,6 +280,7 @@ class PrometheusConfig(BaseModel):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     consciousness: ConsciousnessConfig = Field(default_factory=ConsciousnessConfig)
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
+    goals: GoalsConfig = Field(default_factory=GoalsConfig)
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

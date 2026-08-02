@@ -28,6 +28,7 @@ from prometheus.core.emotions import (
     appraise_drives,
     appraise_action_outcome,
 )
+from prometheus.core.goals import Goal, GoalSystem
 from prometheus.core.identity import Identity
 from prometheus.core.thought import ThoughtGenerator, Thought
 from prometheus.core.decision import DecisionEngine, Decision, ActionType
@@ -85,6 +86,8 @@ class ConsciousnessState(BaseModel):
     dominant_drive: str | None = None
     identity: dict[str, Any] = Field(default_factory=dict)
     working_memory: list[str] = Field(default_factory=list)
+    active_goal_id: str | None = None
+    active_goal_title: str | None = None
 
 
 class ConsciousnessLoop:
@@ -117,6 +120,7 @@ class ConsciousnessLoop:
         procedural_memory: ProceduralMemory | None = None,
         tool_registry: ToolRegistry | None = None,
         self_state_store: SelfStateStore | None = None,
+        goal_system: GoalSystem | None = None,
     ) -> None:
         self._config = config
         self._consciousness_config = config.consciousness
@@ -163,6 +167,15 @@ class ConsciousnessLoop:
         # Event system
         self._event_bus = event_bus
         self._event_logger = event_logger
+
+        # Goal system — the intentionality layer. Drives select goals, goals
+        # generate actions, memory retrieval keys on the active goal.
+        self._goals = goal_system or GoalSystem(
+            config.goals,
+            llm=llm,
+            event_logger=event_logger,
+            event_bus=event_bus,
+        )
 
         # Loop state
         self._tick_number: int = 0
@@ -341,6 +354,13 @@ class ConsciousnessLoop:
         self._last_snapshot_tick = snapshot.tick_number
         self._apply_loop_snapshot(snapshot.loop)
         self._goal_refs = snapshot.goals
+        # Reattach to the goal that was active when the snapshot was taken —
+        # goal records live in SQLite and survive on their own; this seeds
+        # continuity so the restored goal shapes the very first tick.
+        self._goals.restore_refs(
+            snapshot.goals.active_goal_id,
+            snapshot.goals.last_spawn_tick,
+        )
         self._restored_from_snapshot = True
 
         if report.name_conflict:
@@ -400,6 +420,7 @@ class ConsciousnessLoop:
 
         started = time.perf_counter()
         try:
+            self._goal_refs = GoalRefsSnapshot(**self._goals.capture_refs())
             snapshot = capture_self_state(
                 drives=self._drives,
                 emotions=self._emotions,
@@ -554,17 +575,22 @@ class ConsciousnessLoop:
         # 2. APPRAISE
         self._appraise(perceptions)
 
-        # 3. REMEMBER
-        relevant_memories = await self._remember(perceptions)
-
-        # 4. THINK (only if drives are active or messages arrived)
-        thought = None
+        # 3. GOALS — on think-ticks, possibly spawn a goal and select the one
+        # that shapes this tick. This runs BEFORE remember so retrieval keys
+        # on the selected goal instead of on drive telemetry.
         needs_thinking = (
             self._drives.any_drive_active()
             or perceptions.new_messages
             or perceptions.pending_tool_results
         )
+        if needs_thinking:
+            await self._update_goals(perceptions)
 
+        # 4. REMEMBER
+        relevant_memories = await self._remember(perceptions)
+
+        # 5. THINK (only if drives are active or messages arrived)
+        thought = None
         if needs_thinking:
             thought = await self._think(perceptions, relevant_memories)
             self._current_thought = thought
@@ -577,13 +603,16 @@ class ConsciousnessLoop:
             curiosity = self._drives.get_drive("curiosity")
             self._drives.satisfy_action("thinking", amount=curiosity.satisfaction_rate * 0.3)
 
-        # 5. DECIDE
+        # 6. DECIDE
         decision = None
         if thought:
             decision = await self._decide(thought)
+            # Every decision carries the goal it served (None only when no
+            # goal is selectable) — this is the log's goal provenance.
+            decision.goal_id = self._goals.active_goal_id
             self._last_decision = decision
 
-        # 6. ACT
+        # 7. ACT
         action_result = None
         if decision and decision.action_type != ActionType.WAIT:
             action_result = await self._act(decision)
@@ -603,21 +632,21 @@ class ConsciousnessLoop:
             self._ticks_since_action += 1
             self._consecutive_thoughts += 1
 
-        # 7. REFLECT
+        # 8. REFLECT (includes goal valence/progress coupling)
         if decision and action_result:
             await self._reflect(decision, action_result)
 
         # Per-tick diagnostic line for live monitoring of overnight runs
         self._log_tick_summary(perceptions, thought, decision, action_result)
 
-        # 8. BROADCAST
+        # 9. BROADCAST
         state = self.get_state()
         await self._broadcast(state)
 
-        # 9. LOG
+        # 10. LOG
         await self._log(state_before, perceptions, thought, decision, action_result)
 
-        # 10. PERSIST — periodic self-state snapshot, so a hard kill costs at
+        # 11. PERSIST — periodic self-state snapshot, so a hard kill costs at
         # most `snapshot_interval_ticks` of lived experience.
         interval = self._persistence_config.snapshot_interval_ticks
         if interval > 0 and self._tick_number % interval == 0:
@@ -763,17 +792,70 @@ class ConsciousnessLoop:
                 )
                 self._emotions.appraise(appraisal)
 
+    # ── Goals ─────────────────────────────────────────────────────────────
+
+    @property
+    def goal_system(self) -> GoalSystem:
+        """The goal system — the intentionality layer."""
+        return self._goals
+
+    async def _update_goals(self, perceptions: Perception) -> Goal | None:
+        """Spawn (novelty-gated) and select the goal that shapes this tick.
+
+        Spawning consumes the previous tick's monologue — the thought feeds
+        forward into what the entity chooses to want (signature #1 serving
+        signature #4). Failures are isolated: the goal layer must never be
+        able to take a tick down.
+
+        Returns:
+            The selected goal, or None when no goal is selectable.
+        """
+        try:
+            thought_content = (
+                self._current_thought.content if self._current_thought else ""
+            )
+            await self._goals.maybe_spawn_goal(
+                tick_number=self._tick_number,
+                drives=self._drives,
+                thought_content=thought_content,
+                perception_summary=perceptions.summary,
+                available_tools=[t["name"] for t in self._tools.list()],
+            )
+            return await self._goals.select_goal(self._tick_number, self._drives)
+        except Exception:
+            logger.exception("[goal] goal update failed; tick continues without goal")
+            return None
+
     # ── Remember ──────────────────────────────────────────────────────────
 
     async def _remember(self, perceptions: Perception) -> list[dict[str, Any]]:
-        """Retrieve relevant memories based on current perceptions."""
-        if not perceptions.summary or perceptions.summary == "Nothing notable happening right now":
+        """Retrieve memories keyed on the active goal and any new messages.
+
+        The query is intent, not telemetry: the active goal's title,
+        description and top open questions, plus new-message content when
+        present. With neither, retrieval is skipped entirely — embedding
+        similarity against drive telemetry returned noise (baseline audit:
+        "retrieval queries are telemetry").
+        """
+        query_parts: list[str] = []
+        goal = self._goals.active_goal
+        if goal is not None:
+            query_parts.append(goal.title)
+            if goal.description:
+                query_parts.append(goal.description)
+            query_parts.extend(goal.open_questions[:3])
+        for msg in perceptions.new_messages:
+            content = msg.get("content", "")
+            if content:
+                query_parts.append(content[:300])
+
+        if not query_parts:
             return []
 
         try:
             emotional_filter = self._emotions.get_dict()
             memories = await self._episodic.retrieve(
-                query=perceptions.summary,
+                query="\n".join(query_parts),
                 emotional_filter=emotional_filter,
                 limit=5,
             )
@@ -842,19 +924,25 @@ class ConsciousnessLoop:
             for d in self._drives.get_active_drives()
         ]
 
-        # Circuit breaker: force tool_use after 3+ ticks of inaction
+        # Circuit breaker: force tool_use after 3+ ticks of inaction. The
+        # forced action is the selected goal's top next_action when one
+        # exists — pursuit, not a hardcoded stand-in for intent.
         if self._ticks_since_action >= 3 and available_tools:
-            forced_tool = self._select_forced_tool(available_tools)
-            if forced_tool:
+            forced = self._select_forced_action(available_tools)
+            if forced:
+                forced_tool, forced_args, forced_reason = forced
                 logger.info(
-                    "Circuit breaker: forcing tool_use after %d ticks of inaction -> %s",
-                    self._ticks_since_action, forced_tool["name"],
+                    "Circuit breaker: forcing tool_use after %d ticks of inaction -> %s (%s)",
+                    self._ticks_since_action, forced_tool["name"], forced_reason,
                 )
                 return Decision(
                     action_type=ActionType.TOOL_USE,
                     tool_name=forced_tool["name"],
-                    tool_args=self._generate_forced_args(forced_tool["name"]),
-                    reasoning=f"Circuit breaker: {self._ticks_since_action} ticks without action",
+                    tool_args=forced_args,
+                    reasoning=(
+                        f"Circuit breaker: {self._ticks_since_action} ticks "
+                        f"without action — {forced_reason}"
+                    ),
                     drives_addressed=forced_tool.get("drives", []),
                     confidence=0.8,
                     parse_path="circuit_breaker_forced",
@@ -1129,6 +1217,30 @@ class ConsciousnessLoop:
                 if drive_name in self._drives.drives:
                     self._drives.get_drive(drive_name).frustrate(0.05)
 
+        # Goal-valence coupling: the outcome of a tool action taken while a
+        # goal was selected changes that goal's future pursuit — its valence
+        # history feeds selection weight, frustration pausing, and
+        # abandonment. The stored episode's ID makes the mutation auditable.
+        goal = self._goals.active_goal
+        if (goal is not None
+                and decision.goal_id == goal.id
+                and decision.action_type == ActionType.TOOL_USE):
+            try:
+                await self._goals.record_outcome(
+                    goal,
+                    tick_number=self._tick_number,
+                    tool_name=decision.tool_name,
+                    tool_args=decision.tool_args,
+                    success=not is_failure,
+                    outcome_text=result,
+                    valence=outcome_appraisal.valence_shift,
+                    episode_ids=[episode.id],
+                )
+            except Exception:
+                logger.exception(
+                    "[goal] outcome coupling failed; tick continues",
+                )
+
     # ── Broadcast ─────────────────────────────────────────────────────────
 
     async def _broadcast(self, state: ConsciousnessState) -> None:
@@ -1154,6 +1266,7 @@ class ConsciousnessLoop:
                 "tool_args": decision.tool_args,
                 "reasoning": decision.reasoning,
                 "confidence": decision.confidence,
+                "goal_id": decision.goal_id,
                 "parse_path": decision.parse_path,
                 "raw_output": decision.raw_output,
             }
@@ -1168,6 +1281,7 @@ class ConsciousnessLoop:
             parse_path=decision.parse_path if decision else None,
             forced=(decision.parse_path == "circuit_breaker_forced") if decision else None,
             drives=self._drives.get_state(),
+            goal_id=decision.goal_id if decision else self._goals.active_goal_id,
         )
 
     def _log_tick_summary(
@@ -1188,11 +1302,12 @@ class ConsciousnessLoop:
         drive_str = " ".join(
             f"{name}={value:.2f}" for name, value in self._drives.get_state().items()
         )
+        goal_str = self._goals.active_goal_id or "-"
 
         if decision is None:
             logger.info(
-                "[tick %d] trigger=%s | drives: %s | idle (no decision)",
-                self._tick_number, perceptions.trigger, drive_str,
+                "[tick %d] trigger=%s | goal=%s | drives: %s | idle (no decision)",
+                self._tick_number, perceptions.trigger, goal_str, drive_str,
             )
             return
 
@@ -1201,9 +1316,10 @@ class ConsciousnessLoop:
         result_snip = action_result[:80].replace("\n", " ") if action_result else "-"
 
         logger.info(
-            "[tick %d] trigger=%s | drives: %s | action=%s tool=%s parse=%s%s | thought=%r | result=%r",
+            "[tick %d] trigger=%s | goal=%s | drives: %s | action=%s tool=%s parse=%s%s | thought=%r | result=%r",
             self._tick_number,
             perceptions.trigger,
+            decision.goal_id or goal_str,
             drive_str,
             decision.action_type,
             decision.tool_name or "-",
@@ -1230,36 +1346,74 @@ class ConsciousnessLoop:
         "autonomy": ["shell", "execute_code"],
     }
 
-    def _select_forced_tool(self, available_tools: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Pick the best tool for the dominant drive when the circuit breaker fires."""
+    def _select_forced_action(
+        self, available_tools: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+        """Pick tool + args for the circuit breaker, keyed on the selected goal.
+
+        Preference order: the selected goal's top next_action (when it names
+        an available tool), then the dominant drive's preferred tools, then
+        any non-journal tool. Args are derived from the goal's own content
+        (or, with no goal, from the current thought); a tool whose args
+        cannot be honestly derived is skipped. Expression pressure redirects
+        toward journaling about the goal.
+
+        Returns:
+            (tool, args, reason) or None if nothing forceable is available.
+        """
         available_names = {t["name"] for t in available_tools}
         tool_by_name = {t["name"]: t for t in available_tools}
+        thought_text = self._current_thought.content if self._current_thought else ""
+
+        def derive(tool_name: str) -> dict[str, Any] | None:
+            return self._goals.forced_action_args(tool_name, thought_text)
+
+        # The forced action becomes the selected goal's top next_action.
+        goal = self._goals.active_goal
+        if goal is not None and goal.next_actions:
+            top = goal.next_actions[0]
+            if top.tool and top.tool in available_names:
+                args = derive(top.tool)
+                if args is not None:
+                    return (
+                        tool_by_name[top.tool], args,
+                        f"goal '{goal.title[:50]}' next action: {top.description[:80]}",
+                    )
 
         dominant = self._drives.get_dominant_drive()
         drive_name = dominant.name if dominant else "curiosity"
+        reason = (
+            f"pursuing goal '{goal.title[:50]}'" if goal is not None
+            else f"{drive_name} pressure"
+        )
 
-        # Try preferred tools for this drive
+        # High expression favors journaling/publishing about the goal.
+        if (goal is not None and drive_name == "expression"
+                and "journal" in available_names):
+            args = derive("journal")
+            if args is not None:
+                return tool_by_name["journal"], args, f"journaling about goal '{goal.title[:50]}'"
+
+        # Preferred tools for the dominant drive, skipping any tool whose
+        # args cannot be honestly derived (e.g. web_search with no goal and
+        # no thought to build a query from).
         for tool_name in self._DRIVE_TOOL_PREFERENCE.get(drive_name, []):
             if tool_name in available_names:
-                return tool_by_name[tool_name]
+                args = derive(tool_name)
+                if args is not None:
+                    return tool_by_name[tool_name], args, reason
 
         # Fallback: first available tool that isn't journal
         for t in available_tools:
             if t["name"] != "journal":
-                return t
-        return available_tools[0] if available_tools else None
-
-    def _generate_forced_args(self, tool_name: str) -> dict[str, Any]:
-        """Generate sensible default args when the circuit breaker forces a tool."""
-        if tool_name == "web_search":
-            return {"query": "interesting projects to build"}
-        if tool_name == "shell":
-            return {"command": "ls ~/projects || mkdir -p ~/projects && ls ~/projects"}
-        if tool_name == "execute_code":
-            return {"code": "import sys; print(f'Python {sys.version}')"}
-        if tool_name == "journal":
-            return {"entry": "Reflecting on what to do next."}
-        return {}
+                args = derive(t["name"])
+                if args is not None:
+                    return t, args, reason
+        if available_tools:
+            args = derive(available_tools[0]["name"])
+            if args is not None:
+                return available_tools[0], args, reason
+        return None
 
     # ── Repeated Command Detection ────────────────────────────────────────
 
@@ -1325,6 +1479,9 @@ class ConsciousnessLoop:
             working_memory=self._working_memory.get_context_strings(5),
             relevant_memories=memories,
             current_mood=self._emotions.get_mood_summary(),
+            active_goal=self._goals.get_goal_context(
+                expression_active=self._drives.get_drive("expression").is_active,
+            ),
         )
 
     def _calculate_tick_rate(self) -> float:
@@ -1361,8 +1518,11 @@ class ConsciousnessLoop:
         """Get the full cognitive state snapshot."""
         active_drives = self._drives.get_active_drives()
         dominant = self._drives.get_dominant_drive()
+        active_goal = self._goals.active_goal
 
         return ConsciousnessState(
+            active_goal_id=active_goal.id if active_goal else None,
+            active_goal_title=active_goal.title if active_goal else None,
             tick_number=self._tick_number,
             timestamp=time.time(),
             is_running=self._is_running,

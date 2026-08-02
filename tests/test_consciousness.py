@@ -226,9 +226,11 @@ class TestConsciousnessLoop:
     @pytest.fixture
     def config(self, tmp_path: Path) -> PrometheusConfig:
         config = PrometheusConfig()
-        # Keep self-state snapshots inside the test's tmp dir so loop tests
-        # never touch (or restore from) a real data/self_state.json.
+        # Keep self-state snapshots and the goal store inside the test's tmp
+        # dir so loop tests never touch (or restore from) a real
+        # data/self_state.json or data/goals.db.
         config.persistence.path = str(tmp_path / "self_state.json")
+        config.goals.db_path = str(tmp_path / "goals.db")
         return config
 
     @pytest.fixture

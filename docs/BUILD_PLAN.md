@@ -55,17 +55,23 @@ reflect the repo as of the most recent completed phase:
    STATUS: partially built. Thoughts enter working memory and shape decisions.
 2. **Temporal continuity** — persistent memory plus a self-narrative that
    connects past to present across sessions.
-   STATUS: half-built. Drives, emotions, identity (narrative included),
-   working memory and the tick counter now survive a restart via atomic
-   SelfState snapshots. But identity still never mutates, so the narrative
+   STATUS: mostly built. Drives, emotions, identity (narrative included),
+   working memory, the tick counter AND goals now survive a restart (SelfState
+   snapshots + the SQLite goal store); the previously active goal shapes the
+   first tick after reboot. But identity still never mutates, so the narrative
    that persists is the one it booted with.
 3. **Valenced experience** — things matter to it; outcomes have stakes that
    change future behavior.
-   STATUS: half-built. A PAD emotional model runs and colors prompts, but
-   valence never feeds back into what the entity chooses to pursue.
+   STATUS: mostly built. The PAD model colors prompts, and outcome valence now
+   feeds back into pursuit: every tool outcome lands in the serving goal's
+   valence_history, which scales its selection weight — sustained frustration
+   pauses a goal, repeated frustration abandons it, success reinforces it.
 4. **Intentionality** — it is curious ABOUT something, not just curious.
-   STATUS: missing. Drives are objectless scalars; a static drive→tool table
-   is a scheduler, not motivation.
+   STATUS: built (foreground). Drives select goals with objects (title,
+   open questions, next actions, artifacts); goals shape thought, decision
+   and retrieval each think-tick; even the circuit breaker forces the goal's
+   own next action instead of hardcoded intent. Background-mind reflection on
+   goals arrives in Phase 4.
 
 Your job is to build the missing three without breaking the one that works.
 When you face a judgment call this spec doesn't cover — and you will face
@@ -186,7 +192,7 @@ field for future migrations. Emit snapshot/restore events to the JSONL log.
   restart); suite is 439 green. Fixed in passing: `GET /api/memories?query=`
   passed `n_results` to a `limit` parameter.
 
-### Phase 2 — Give wanting an object (the goal layer) [STATUS: NOT STARTED]
+### Phase 2 — Give wanting an object (the goal layer) [STATUS: COMPLETE]
 
 `Goal` model: id, title, description, motivation (drives served, with
 weights), status (active / paused / pending / completed / abandoned),
@@ -234,7 +240,20 @@ Loop integration:
   and should trend toward zero in real runs.
 - Hard Constraints re-read; no violations.
 
-**State delta:** _(appended by the completing session — ≤5 lines)_
+**State delta:**
+- `prometheus/core/goals.py`: `Goal` + `GoalStore` (SQLite, `data/goals.db`) +
+  `GoalSystem` (selection = pressure×affinity×staleness×valence; novelty spawning
+  w/ LLM + heuristic fallback; frustration pause/abandon; completion; review mode);
+  new `goals` config block; JSONL events `goal.spawned/.selected/.progress/.status_changed`.
+- Loop: goal selection precedes retrieval; `_remember` keys on goal+messages
+  (telemetry query gone); prompts carry the goal (PROJECT DEPTH replaced); breaker
+  forces the goal's top next_action (hardcoded query removed); outcomes couple into
+  `valence_history`; every decision and tick event carries `goal_id`.
+- API: `GET /api/goals[?status=]`, `GET /api/goals/{id}`, `POST .../approve|reject`.
+  Snapshot's `GoalRefsSnapshot` now carries active_goal_id/goal_ids/last_spawn_tick.
+- `EpisodicMemory.retrieve` now re-ranks by `relevance_boost` (mood congruence real).
+- `tests/test_goals.py` (68 tests incl. restart-persistence integration test) plus
+  API/prompt/memory additions; suite is 522 green.
 
 ### Phase 3 — vLLM provider (remote, two endpoints) [STATUS: NOT STARTED]
 

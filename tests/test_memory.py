@@ -241,6 +241,35 @@ class TestEpisodicMemory:
             assert "relevance_boost" in positive_results[0]
 
     @pytest.mark.asyncio
+    async def test_relevance_boost_reranks_results(self, episodic: EpisodicMemory) -> None:
+        """Mood-congruent retrieval is real: the boost changes the ORDER, not
+        just a field nobody reads (the baseline's no-op is fixed)."""
+        await episodic.store(Episode(
+            content="A moment worth remembering", emotional_valence=-0.9,
+        ))
+        await episodic.store(Episode(
+            content="A moment worth remembering too", emotional_valence=0.9,
+        ))
+
+        happy_view = await episodic.retrieve(
+            "a memorable moment", emotional_filter={"valence": 0.9},
+        )
+        sad_view = await episodic.retrieve(
+            "a memorable moment", emotional_filter={"valence": -0.9},
+        )
+
+        assert happy_view[0]["emotional_valence"] > 0
+        assert sad_view[0]["emotional_valence"] < 0
+        # And the ordering matches the boosted score, ascending in
+        # (distance - boost): lower is more relevant.
+        for view in (happy_view, sad_view):
+            scores = [
+                r.get("distance", 1.0) - r.get("relevance_boost", 0.0)
+                for r in view
+            ]
+            assert scores == sorted(scores)
+
+    @pytest.mark.asyncio
     async def test_update_importance(self, episodic: EpisodicMemory) -> None:
         ep = Episode(content="Test", importance=0.5)
         await episodic.store(ep)

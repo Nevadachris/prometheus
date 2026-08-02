@@ -96,6 +96,67 @@ class TestPromptBuilder:
         assert "journal" in user_msg
         assert "curiosity" in user_msg
 
+    @pytest.fixture
+    def goal(self) -> dict:
+        return {
+            "id": "g-1",
+            "title": "Build a fractal art generator",
+            "description": "Render fractal images and iterate until sharable.",
+            "open_questions": ["Which algorithms render fastest in Python?"],
+            "next_actions": ["Search for fractal rendering algorithms"],
+            "artifacts": ["~/projects/fractal"],
+            "ticks_invested": 4,
+            "recent_valence": 0.1,
+            "expression_hint": False,
+        }
+
+    def test_system_prompt_includes_goal(
+        self, builder: PromptBuilder, context: CognitiveContext, goal: dict,
+    ) -> None:
+        context["active_goal"] = goal
+        prompt = builder.build_system_prompt(context)
+        assert "Your Current Goal" in prompt
+        assert "fractal art generator" in prompt
+        assert "Which algorithms render fastest in Python?" in prompt
+        assert "Search for fractal rendering algorithms" in prompt
+        assert "~/projects/fractal" in prompt
+
+    def test_system_prompt_without_goal_has_no_goal_section(
+        self, builder: PromptBuilder, context: CognitiveContext,
+    ) -> None:
+        prompt = builder.build_system_prompt(context)
+        assert "Your Current Goal" not in prompt
+
+    def test_goal_section_expression_hint(
+        self, builder: PromptBuilder, context: CognitiveContext, goal: dict,
+    ) -> None:
+        goal["expression_hint"] = True
+        context["active_goal"] = goal
+        prompt = builder.build_system_prompt(context)
+        assert "journaling or writing" in prompt
+
+    def test_decision_prompt_goal_focus_replaces_project_depth(
+        self, builder: PromptBuilder, context: CognitiveContext, goal: dict,
+    ) -> None:
+        """The generic PROJECT DEPTH patch is gone; the selected goal (its
+        description, top open question, next action) shapes decisions instead."""
+        context["active_goal"] = goal
+        messages = builder.build_decision_prompt(context, "thinking", [])
+        user_msg = messages[1].content
+        assert "PROJECT DEPTH" not in user_msg
+        assert "GOAL FOCUS" in user_msg
+        assert "Build a fractal art generator" in user_msg
+        assert "Search for fractal rendering algorithms" in user_msg
+        assert "Which algorithms render fastest in Python?" in user_msg
+
+    def test_decision_prompt_without_goal_focus_fallback(
+        self, builder: PromptBuilder, context: CognitiveContext,
+    ) -> None:
+        messages = builder.build_decision_prompt(context, "thinking", [])
+        user_msg = messages[1].content
+        assert "PROJECT DEPTH" not in user_msg
+        assert "no current goal" in user_msg
+
     def test_chat_response_prompt(self, builder: PromptBuilder, context: CognitiveContext) -> None:
         messages = builder.build_chat_response_prompt(context, "How are you?")
         assert messages[-1].role == MessageRole.USER

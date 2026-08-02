@@ -139,17 +139,21 @@ class LoopSnapshot(BaseModel):
 
 
 class GoalRefsSnapshot(BaseModel):
-    """Goal references — forward-compatible placeholder for Phase 2.
+    """Goal references — the snapshot's link into the SQLite goal store.
 
-    Phase 1 has no goal system, so this rides along empty. `extra="allow"`
-    means a snapshot written by a later phase round-trips its goal fields
-    through this code intact instead of silently dropping them.
+    Goal *records* live in their own store (`prometheus/core/goals.py`); the
+    self-state snapshot carries only references plus the spawn-cooldown
+    bookkeeping, so the previously active goal shapes the very first tick
+    after a restart. `extra="allow"` means a snapshot written by a later,
+    richer goal layer round-trips through this code intact instead of
+    silently dropping fields.
     """
 
     model_config = ConfigDict(extra="allow")
 
     active_goal_id: str | None = None
     goal_ids: list[str] = Field(default_factory=list)
+    last_spawn_tick: int = 0
 
 
 class SelfStateSnapshot(BaseModel):

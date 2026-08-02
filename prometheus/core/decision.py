@@ -42,6 +42,9 @@ class Decision(BaseModel):
     confidence: float = 0.5
     drives_addressed: list[str] = Field(default_factory=list)
     timestamp: float = Field(default_factory=time.time)
+    # The goal this decision served (None only when no goal is selectable).
+    # Every decision in the JSONL log carries this.
+    goal_id: str | None = None
     # Diagnostics: how this decision was produced and the raw model output that
     # backed it. Surfaced in per-tick logs so overnight runs are diagnosable.
     parse_path: str = ""
