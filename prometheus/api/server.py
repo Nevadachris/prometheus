@@ -139,22 +139,28 @@ class PrometheusApp:
         episodic = EpisodicMemory(db_path=config.memory.episodic_db_path)
         semantic = SemanticMemory(db_path=config.memory.semantic_db_path)
 
-        # Tool registry
+        # Tool registry. Every tool that reaches the network is handed the
+        # event logger: each one emits a `net_request` event with the full URL
+        # before the request leaves, which is the entity's egress audit
+        # (docs/OPERATIONS.md). A network tool registered without it is a hole
+        # in that audit, so `test_safety.py` asserts this wiring.
         tool_registry = ToolRegistry()
         tool_registry.register(WebSearchTool(
             brave_api_key=config.search.brave_api_key,
             max_results=config.search.max_results,
             country=config.search.country,
             search_lang=config.search.search_lang,
+            event_logger=self.event_logger,
         ))
         tool_registry.register(WebFetchTool(
             max_chars=config.search.fetch_max_chars,
+            event_logger=self.event_logger,
         ))
         tool_registry.register(FileReadTool())
         tool_registry.register(FileWriteTool())
         tool_registry.register(CodeExecutorTool())
         tool_registry.register(JournalTool())
-        tool_registry.register(APICallerTool())
+        tool_registry.register(APICallerTool(event_logger=self.event_logger))
 
         # Conditionally register shell tool if VM access is enabled
         if config.vm.enabled:
@@ -180,7 +186,17 @@ class PrometheusApp:
         )
 
         await self.consciousness.start()
-        logger.info("Prometheus is alive.")
+        if self.consciousness.halted_by_kill_file:
+            # The brake was on at boot, so the loop never started. The API
+            # stays up so the operator can inspect state and `GET /api/safety`
+            # can say why nothing is ticking.
+            logger.error(
+                "[safety] Prometheus booted HALTED — %s exists. Remove it and "
+                "restart to resume; the API is up for inspection meanwhile.",
+                config.safety.kill_file_path,
+            )
+        else:
+            logger.info("Prometheus is alive.")
 
     async def _health_check_llm(self, llm: Any, endpoint: LLMConfig) -> None:
         """Check a provider's configured endpoint, if it supports checking.

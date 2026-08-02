@@ -13,9 +13,17 @@ from typing import Any
 
 import httpx
 
+from prometheus.tools.audit import NetRequestSink, audit_net_request
 from prometheus.tools.base import BaseTool, ToolResult
 
 logger = logging.getLogger(__name__)
+
+BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
+DDG_INSTANT_ANSWER_URL = "https://api.duckduckgo.com/"
+DDG_LIBRARY_URL = "https://duckduckgo.com/"
+"""The `duckduckgo_search` library makes its own requests, so this is the host
+it is known to call rather than a URL this module builds. It is audited as an
+intent-to-request: the alternative is a silent egress path."""
 
 
 class WebSearchTool(BaseTool):
@@ -32,12 +40,17 @@ class WebSearchTool(BaseTool):
         country: str = "us",
         search_lang: str = "en",
         timeout: float = 15.0,
+        event_logger: NetRequestSink | None = None,
     ) -> None:
         self._brave_api_key = brave_api_key
         self._max_results = max_results
         self._country = country
         self._search_lang = search_lang
         self._timeout = timeout
+        # Outbound audit sink: each provider attempt emits `net_request` before
+        # it leaves, so a search that falls through all three providers leaves
+        # three entries rather than one (docs/OPERATIONS.md).
+        self._event_logger = event_logger
 
     @property
     def name(self) -> str:
@@ -107,9 +120,13 @@ class WebSearchTool(BaseTool):
 
     async def _brave_search(self, query: str) -> ToolResult:
         """Search using Brave Search API."""
+        await audit_net_request(
+            self._event_logger, tool=self.name, url=BRAVE_SEARCH_URL,
+            method="GET", provider="brave",
+        )
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             resp = await client.get(
-                "https://api.search.brave.com/res/v1/web/search",
+                BRAVE_SEARCH_URL,
                 params={
                     "q": query,
                     "count": self._max_results,
@@ -150,6 +167,10 @@ class WebSearchTool(BaseTool):
 
     async def _ddg_search(self, query: str) -> ToolResult:
         """Search using duckduckgo-search library."""
+        await audit_net_request(
+            self._event_logger, tool=self.name, url=DDG_LIBRARY_URL,
+            method="GET", provider="duckduckgo_library",
+        )
         loop = asyncio.get_event_loop()
 
         def _do_search() -> list[dict[str, str]]:
@@ -186,10 +207,14 @@ class WebSearchTool(BaseTool):
 
     async def _ddg_instant_answer(self, query: str) -> ToolResult:
         """Fallback to DuckDuckGo Instant Answer API."""
+        await audit_net_request(
+            self._event_logger, tool=self.name, url=DDG_INSTANT_ANSWER_URL,
+            method="GET", provider="duckduckgo_instant",
+        )
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 response = await client.get(
-                    "https://api.duckduckgo.com/",
+                    DDG_INSTANT_ANSWER_URL,
                     params={"q": query, "format": "json", "no_html": "1"},
                 )
                 response.raise_for_status()

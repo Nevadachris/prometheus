@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from prometheus.tools.audit import NetRequestSink, audit_net_request
 from prometheus.tools.base import BaseTool, ToolResult
 
 logger = logging.getLogger(__name__)
@@ -87,10 +88,14 @@ class WebFetchTool(BaseTool):
         max_chars: int = 4000,
         timeout: float = 15.0,
         max_redirects: int = 3,
+        event_logger: NetRequestSink | None = None,
     ) -> None:
         self._max_chars = max_chars
         self._timeout = timeout
         self._max_redirects = max_redirects
+        # Outbound audit sink: every fetch emits `net_request` with the full
+        # URL before the connection opens (docs/OPERATIONS.md).
+        self._event_logger = event_logger
 
     @property
     def name(self) -> str:
@@ -136,6 +141,12 @@ class WebFetchTool(BaseTool):
         # Basic URL validation
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
+
+        # Audit BEFORE the request: a fetch that hangs or dies is exactly the
+        # one an operator needs to find in the log.
+        await audit_net_request(
+            self._event_logger, tool=self.name, url=url, method="GET",
+        )
 
         try:
             async with httpx.AsyncClient(

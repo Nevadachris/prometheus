@@ -236,6 +236,30 @@ persistence:
   fresh_start: false                  # true = ignore the snapshot and boot clean
                                       # (the old snapshot is kept as *.superseded-<ts>)
 
+# ─── Safety Rails (the in-repo half of containment) ──────────────────────────
+# The other half is host-level and is NOT configured here: Tailscale ACLs
+# restricting this LXC to the two vLLM ports, vLLM bound to the tailscale
+# interface with API-key auth, nightly Proxmox snapshots, off-box shipping of
+# logs/*.jsonl, and a cron watchdog that creates the STOP file when the event
+# log stops beating or the anomaly rate spikes. docs/OPERATIONS.md is the
+# checklist for all of that — read it before running this unattended.
+#
+# THE MANUAL BRAKE:  touch data/STOP
+# The entity snapshots its self-state and halts cleanly at the top of the next
+# tick, and refuses to start ticking again while the file exists. Anything you
+# write into the file is recorded in the safety.kill_file event, so a watchdog
+# can say why it stopped the entity. Delete the file and restart to resume.
+safety:
+  rate_limit_enabled: true            # false counts actions but never refuses one
+  max_actions_per_hour: 60            # meaningful tool actions per rolling window:
+                                      # shell / web_search / web_fetch / write_file /
+                                      # execute_code / read_file. On breach the loop
+                                      # substitutes a forced REST and logs
+                                      # safety.rate_limited. Thinking is never limited.
+  window_seconds: 3600.0              # the rolling window the cap is measured over
+  kill_file_enabled: true             # do not disable this on the LXC
+  kill_file_path: "data/STOP"         # touch this file to stop the entity
+
 # ─── API Server ──────────────────────────────────────────────────────────────
 server:
   host: "0.0.0.0"

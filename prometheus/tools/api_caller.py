@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from prometheus.tools.audit import NetRequestSink, audit_net_request
 from prometheus.tools.base import BaseTool, ToolResult
 
 
@@ -25,10 +26,14 @@ class APICallerTool(BaseTool):
         timeout: float = 15.0,
         max_response_size: int = 10000,
         allowed_domains: list[str] | None = None,
+        event_logger: NetRequestSink | None = None,
     ) -> None:
         self._timeout = timeout
         self._max_response_size = max_response_size
         self._allowed_domains = allowed_domains
+        # Outbound audit sink: every call emits `net_request` with the full URL
+        # before the connection opens (docs/OPERATIONS.md).
+        self._event_logger = event_logger
 
     @property
     def name(self) -> str:
@@ -101,6 +106,14 @@ class APICallerTool(BaseTool):
 
         headers = kwargs.get("headers", {})
         body = kwargs.get("body", "")
+
+        # Audit BEFORE the request, and after the allowlist gate — so every
+        # `net_request` event corresponds to a connection the entity really
+        # opened. Headers and body are deliberately not recorded: they can
+        # carry credentials, and the audit's job is the destination.
+        await audit_net_request(
+            self._event_logger, tool=self.name, url=url, method=method,
+        )
 
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:

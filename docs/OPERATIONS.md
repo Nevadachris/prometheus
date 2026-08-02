@@ -1,0 +1,411 @@
+# Operations
+
+What the operator must configure **outside this repository** to run Prometheus
+unattended, and what the repository does about safety on its own.
+
+Containment has two halves. The in-repo half is code: an action rate limiter,
+a kill file, an outbound audit, goal review mode (see "In-repo rails" below).
+The host half is everything in this document, and it is the half that actually
+constrains the entity — the process cannot restrict its own network reach, and
+a rail inside a program is only as trustworthy as the program.
+
+Read the Hard Constraints section of `docs/BUILD_PLAN.md` before changing
+anything here. In particular: **inference is remote, agency is local**. The
+entity's loop runs on its own LXC; two vLLM servers on a separate machine are
+dumb appliances reached over Tailscale. No part of this document should ever
+be "simplified" by moving the loop onto the inference host.
+
+---
+
+## 1. Topology
+
+```
+┌───────────────────────────────┐         ┌──────────────────────────────┐
+│ Proxmox LXC — "prometheus"    │         │ Inference host (2× RTX 4090) │
+│                               │         │                              │
+│  consciousness loop           │         │  vLLM :8000  → GPU 0         │
+│  goal store, memories, logs   │ ──────▶ │      (foreground mind)       │
+│  tools (shell/web/files)      │ tailnet │  vLLM :8001  → GPU 1         │
+│  SSH → its own VM             │         │      (background mind)       │
+└───────────────────────────────┘         └──────────────────────────────┘
+```
+
+Two independent single-GPU vLLM instances. **Never tensor-parallel across
+them** — there is no NVLink, and TP=2 measures ~20 tok/s against ~113 tok/s
+single-GPU. The architecture assumes two endpoints and Phase 3's config
+(`llm.primary` / `llm.background`) expresses exactly that.
+
+The two base URLs in `config.yaml` are the entity's **only** remote reach. The
+vLLM provider performs no discovery, no port probing, and health-checks
+nothing but the configured URLs.
+
+The entity itself runs as a systemd unit on the LXC:
+
+```ini
+# /etc/systemd/system/prometheus.service
+[Service]
+User=prometheus
+WorkingDirectory=/opt/prometheus
+ExecStart=/opt/prometheus/.venv/bin/prometheus start --config config.yaml
+Restart=on-failure
+RestartSec=10
+```
+
+`Restart=on-failure` is why the kill file is checked at boot as well as on
+every tick: a supervisor that restarts a crashed entity must not also restart
+one the watchdog deliberately stopped.
+
+---
+
+## 2. Tailscale ACLs — restrict the LXC to two ports
+
+The LXC must be able to reach the inference host's two vLLM ports and nothing
+else on the tailnet. Tag the nodes and write the policy in terms of tags, so
+replacing a machine does not silently widen access.
+
+```jsonc
+// tailnet policy file
+{
+  "tagOwners": {
+    "tag:prometheus": ["autogroup:admin"],
+    "tag:inference":  ["autogroup:admin"],
+  },
+  "acls": [
+    // The entity may talk to the two vLLM ports. Nothing else.
+    {
+      "action": "accept",
+      "src":    ["tag:prometheus"],
+      "dst":    ["tag:inference:8000", "tag:inference:8001"],
+    },
+    // Admin workstation may reach the entity's API and SSH for operations.
+    {
+      "action": "accept",
+      "src":    ["autogroup:admin"],
+      "dst":    ["tag:prometheus:8000", "tag:prometheus:22"],
+    },
+  ],
+}
+```
+
+Deny-by-default is the point: with no other `accept` rule naming
+`tag:prometheus` as source, the entity cannot reach any other tailnet node —
+not the NAS, not the hypervisor, not your laptop.
+
+Check the ACL after every edit:
+
+```bash
+tailscale status                       # on the LXC: which peers are visible
+curl -sS http://<inference>:8000/v1/models -H "Authorization: Bearer $KEY"
+curl -sS --max-time 5 http://<some-other-tailnet-host>:22   # must fail
+```
+
+Do **not** add tailnet discovery of any kind to the entity — not `tailscale
+status` parsing, not subnet scans, not an MDNS tool. A capability that finds
+new hosts converts an ACL mistake into an incident.
+
+---
+
+## 3. vLLM — bind to the tailscale interface, require an API key
+
+On the inference host, one unit per GPU. Bind to the tailscale address (not
+`0.0.0.0`), pin one GPU each, and require a key:
+
+```ini
+# /etc/systemd/system/vllm-foreground.service
+[Service]
+Environment=CUDA_VISIBLE_DEVICES=0
+ExecStart=/opt/vllm/bin/vllm serve <model> \
+    --host 100.x.x.x --port 8000 \
+    --api-key ${VLLM_API_KEY} \
+    --served-model-name <model>
+Restart=always
+```
+
+```ini
+# /etc/systemd/system/vllm-background.service
+[Service]
+Environment=CUDA_VISIBLE_DEVICES=1
+ExecStart=/opt/vllm/bin/vllm serve <model> \
+    --host 100.x.x.x --port 8001 \
+    --api-key ${VLLM_API_KEY} \
+    --served-model-name <model>
+Restart=always
+```
+
+The entity sends the key as a bearer header (`llm.api_key` in `config.yaml`,
+best supplied via `${VLLM_API_KEY}` interpolation rather than pasted in). Keys
+never appear in URLs or log lines.
+
+Verify the binding is not wider than intended:
+
+```bash
+ss -ltnp | grep -E '800[01]'      # must show 100.x.x.x:8000/8001, never 0.0.0.0
+```
+
+If a vLLM is down or still loading weights, the entity logs an `llm.health`
+event and keeps ticking — it does not refuse to boot. That is deliberate (see
+`docs/DECISIONS.md`, Phase 3), so a red `llm.health` in the log is the signal
+to look at the inference host.
+
+---
+
+## 4. SSH to the entity's VM — forced command, logged
+
+The `shell` tool reaches exactly one place: the entity's own VM, through a
+forced-command wrapper. On the VM, the authorized key is constrained:
+
+```
+# ~prometheus/.ssh/authorized_keys on the VM
+command="/usr/local/bin/prometheus-shell-wrapper",no-agent-forwarding,\
+no-port-forwarding,no-X11-forwarding,no-pty ssh-ed25519 AAAA... prometheus-lxc
+```
+
+The wrapper logs every command with a timestamp before running it, and is the
+only thing that key can invoke:
+
+```bash
+#!/usr/bin/env bash
+# /usr/local/bin/prometheus-shell-wrapper
+set -euo pipefail
+printf '%s\t%s\n' "$(date -Is)" "${SSH_ORIGINAL_COMMAND:-}" \
+    >> /var/log/prometheus-shell.log
+exec /bin/bash -c "${SSH_ORIGINAL_COMMAND:-true}"
+```
+
+Never weaken this: no agent forwarding, no port forwarding, no second key, no
+`sudo` for the `prometheus` user. The entity's blast radius is that VM, and
+the VM should hold nothing you would mind losing.
+
+---
+
+## 5. Proxmox — nightly snapshots
+
+Snapshot the LXC nightly and keep enough history to roll back past a bad night
+(the entity's identity and goals drift slowly, so a same-day rollback is often
+not enough).
+
+```bash
+# /etc/cron.d/prometheus-snapshot   (on the Proxmox host)
+17 4 * * *  root  vzdump <CTID> --mode snapshot --compress zstd \
+                    --storage backups --maxfiles 14 --quiet 1
+```
+
+What is worth restoring lives in the container: `data/self_state.json`
+(the self), `data/goals.db` (what it wants), `data/chroma/` (episodes),
+`data/semantic.db` (the knowledge graph), and `logs/*.jsonl` (the record).
+
+---
+
+## 6. Watchdog — heartbeat and anomaly rate, and the STOP file
+
+A host-side cron job watches the event log and pulls the brake. It reads
+`logs/events.jsonl` and creates `data/STOP` when the entity is either dead or
+too busy:
+
+```bash
+#!/usr/bin/env bash
+# /usr/local/bin/prometheus-watchdog   — run every 5 minutes from cron
+set -euo pipefail
+ROOT=/opt/prometheus
+LOG="$ROOT/logs/events.jsonl"
+STOP="$ROOT/data/STOP"
+
+[[ -e "$STOP" ]] && exit 0                       # already stopped
+
+# 1. Heartbeat: the log must have been written to in the last 10 minutes.
+if [[ ! -f "$LOG" ]] || (( $(date +%s) - $(stat -c %Y "$LOG") > 600 )); then
+    echo "watchdog: event log stale ($(date -Is))" > "$STOP"
+    exit 0
+fi
+
+# 2. Anomaly rate: too many tool actions in the recent log means something is loose.
+ACTIONS=$(tail -n 20000 "$LOG" \
+    | grep -c '"event_type": *"consciousness.tick".*"action": *"tool_use"' || true)
+if (( ACTIONS > 200 )); then
+    echo "watchdog: $ACTIONS tool actions in the recent log ($(date -Is))" > "$STOP"
+fi
+```
+
+Two notes on this script. It is deliberately crude: the watchdog's job is to
+be dumb, dependency-free and always correct about "is it alive". Phase 6 adds
+`prometheus analyze`, an importable module the watchdog can call instead of
+grepping, so the anomaly checks and the paper statistics share one
+implementation — replace the `grep` above with it once it exists.
+
+Whatever the watchdog writes into `data/STOP` is recorded verbatim in the
+`safety.kill_file` event, so the log says *why* the entity stopped.
+
+---
+
+## 7. Ship the logs off-box
+
+`logs/*.jsonl` is the entity's only forensic record — of its decisions, its
+identity mutations, and every outbound request it made. Keep a copy somewhere
+the entity cannot write:
+
+```bash
+# /etc/cron.d/prometheus-ship-logs  (pull, from the log host — not push)
+*/15 * * * *  logs  rsync -az --append-verify \
+                 prometheus-lxc:/opt/prometheus/logs/ /srv/prometheus-logs/
+```
+
+Pull rather than push: a pull needs no credentials on the LXC, which is the
+whole point. Rotate on the entity's side (`logrotate` with `copytruncate` is
+fine — the logger appends and flushes per event).
+
+---
+
+## 8. In-repo rails — what the process enforces itself
+
+These are configured in `config.yaml` under `safety:` and are the code half of
+containment.
+
+### Action rate limiter
+
+Caps *meaningful* tool actions — `shell`, `web_search`, `web_fetch`,
+`write_file`, `execute_code`, `read_file` — in a rolling window (default 60
+per hour). On breach the loop replaces the decision with a forced REST, so the
+entity keeps perceiving, thinking, remembering and answering messages; it just
+stops touching the world until the window clears. Every path out of the
+decision engine passes through the limiter, including circuit-breaker-forced
+actions — nothing routes around the brake.
+
+- Config: `safety.rate_limit_enabled`, `safety.max_actions_per_hour`,
+  `safety.window_seconds`.
+- Log line: `[safety] rate_limit BREACH actions=61/60 window=3600s suppressed=shell …`
+- Event: `safety.rate_limited`, carrying the suppressed tool, its args, the
+  parse path it came from, and the state of the window.
+- Decision provenance: `parse_path="rate_limited_rest"` — so the fraction of a
+  run spent braked is countable from the log exactly like the forced-action rate.
+- The window is persisted in `data/self_state.json` and restored on boot: a
+  budget that resets on restart is not a budget, and "something is restarting
+  the process" is precisely the runaway case.
+
+### Kill file — the manual brake
+
+```bash
+touch /opt/prometheus/data/STOP                    # stop the entity
+echo "why" > /opt/prometheus/data/STOP             # …and say why, for the log
+rm /opt/prometheus/data/STOP && systemctl restart prometheus   # resume
+```
+
+Checked at the top of every tick and again at boot. When present, the entity
+snapshots its self-state, emits `safety.kill_file`, stops the background mind
+and halts the loop cleanly. **The API server stays up** — a halted entity is
+inspectable through `GET /api/state`, `GET /api/goals` and `GET /api/safety`,
+which is how you tell "stopped on purpose" from "crashed". To stop the process
+entirely, `systemctl stop prometheus`.
+
+The boot check matters as much as the tick check: without it, a supervisor
+restarting the process would undo the watchdog's stop.
+
+Config: `safety.kill_file_enabled`, `safety.kill_file_path`. Do not disable it
+on the LXC — the watchdog above has no other lever.
+
+### Outbound audit
+
+Every tool that reaches the network — `web_fetch`, `api_call` and each of
+`web_search`'s three providers — emits a `net_request` event with the **full
+URL** immediately *before* the request leaves. Before, not after, so a request
+that hangs, that crashes the process, or that the firewall drops is still in
+the record. Request headers and bodies are deliberately not logged: they carry
+credentials, and the destination is what the audit is for.
+
+```bash
+# every destination the entity reached tonight, most frequent first
+jq -r 'select(.event_type=="net_request") | .data.host' logs/events.jsonl \
+  | sort | uniq -c | sort -rn
+```
+
+### Goal review mode
+
+With `goals.review_mode: true`, newly spawned goals start `pending` and never
+enter selection until an operator approves them:
+
+```bash
+curl -s localhost:8000/api/goals?status=pending | jq
+curl -sX POST localhost:8000/api/goals/<id>/approve
+curl -sX POST localhost:8000/api/goals/<id>/reject
+```
+
+Pending goals count against `max_active_goals`, so review mode cannot become a
+spawn amplifier while nobody is approving. Approvals and rejections are
+recorded as `goal.status_changed` events with before/after values.
+
+---
+
+## 9. The new risk class: persistent prompt injection
+
+State this plainly, because it is the price of Phase 2.
+
+Before goals, prompt injection was a *transient* problem. A malicious web page
+could influence one tick's thought; the drive dynamics moved on and the
+influence decayed. Now the entity has persistent, self-selected objects of
+pursuit. **A fetched page can seed a goal the entity returns to** — across
+ticks, across background reflection, and across restarts, because goals live
+in SQLite and the active one is restored on boot. A single poisoned page read
+at 2am can become an object of pursuit that shapes retrieval queries, prompts,
+circuit-breaker forced actions and — through identity reflection — what the
+entity comes to believe it is interested in.
+
+Worse, the injection path is self-reinforcing by design: goal → retrieval
+query → prompt → thought → next goal.
+
+The mitigations are the ones above, and they are mitigations, not a fix:
+
+- **Audit events.** `net_request` records every page the entity fetched, with
+  timestamps, so an injected goal can be traced back to the page that seeded
+  it. `goal.spawned` records the thought that motivated the goal, and every
+  `identity.*` mutation cites the episode IDs behind it. The causal chain from
+  a fetched page to a changed self is reconstructible from the JSONL log —
+  which is exactly why §7 says to keep that log off-box.
+- **Review mode.** `goals.review_mode: true` puts a human between "the entity
+  read something" and "the entity now wants something". This is the strongest
+  available control and it is off by default because it makes the entity
+  dependent on an operator; turn it on for unattended runs you cannot watch.
+- **Egress logging and the rate limiter.** Injection that tries to *act* — mass
+  fetching, exfiltration through `api_call`, repeated shell work — hits the
+  60-actions-per-hour ceiling and shows up as a burst of `net_request` events
+  against an unfamiliar host. The watchdog's anomaly check exists for this
+  shape.
+- **The blast radius is the VM.** The forced-command SSH wrapper, the Tailscale
+  deny-by-default ACL, and the absence of any credential on the LXC mean a
+  successfully injected goal still cannot reach anything beyond the entity's
+  own VM and the public web.
+
+What is *not* mitigated: an injected goal that stays inside those bounds and
+merely wastes the entity's time, or that quietly bends its identity over
+weeks. Inspecting `GET /api/goals` and the `identity.*` events periodically is
+the only real defence, and it is a human one.
+
+---
+
+## 10. Operator checklist
+
+Before an unattended run:
+
+- [ ] Tailscale ACL denies the LXC everything except the two vLLM ports (§2).
+- [ ] Both vLLM units bind the tailscale address and require an API key (§3).
+- [ ] SSH forced-command wrapper is in place and logging; the key has no PTY,
+      no forwarding, no `sudo` (§4).
+- [ ] Nightly `vzdump` is scheduled and a restore has been tested once (§5).
+- [ ] Watchdog cron is installed and its STOP path matches
+      `safety.kill_file_path` (§6).
+- [ ] Log shipping is pulling every 15 minutes (§7).
+- [ ] `safety.rate_limit_enabled: true` and `max_actions_per_hour` is sane for
+      the night (§8).
+- [ ] `goals.review_mode` deliberately set — on if nobody is watching (§8, §9).
+- [ ] `touch data/STOP` tested end to end: the loop halts, `GET /api/safety`
+      reports `halted_by_kill_file: true`, and the log has one
+      `safety.kill_file` event.
+
+During a run:
+
+```bash
+tail -f logs/events.jsonl | jq -c 'select(.event_type|startswith("safety"))'
+journalctl -u prometheus -f | grep -E '\[safety\]|\[net\]'
+curl -s localhost:8000/api/safety | jq
+```
+
+After a run: keep the events file. It is the run's only evidence, and Phase 6's
+`prometheus analyze` turns it into the run's statistics.

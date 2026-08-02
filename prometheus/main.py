@@ -75,6 +75,12 @@ def _start_server(args: argparse.Namespace) -> None:
           f"{'' if config.llm.has_distinct_background() else ' [inherited]'}")
     print(f"Server: http://{config.server.host}:{config.server.port}")
     print(f"WebSocket: ws://{config.server.host}:{config.server.port}/ws/consciousness")
+    if config.safety.kill_file_enabled:
+        print(f"Manual brake: touch {config.safety.kill_file_path} "
+              f"(snapshots state and halts cleanly; see docs/OPERATIONS.md)")
+    print(f"Action limit: {config.safety.max_actions_per_hour} meaningful actions "
+          f"per {config.safety.window_seconds:.0f}s"
+          f"{'' if config.safety.rate_limit_enabled else ' [NOT ENFORCED]'}")
     print("---")
 
     app = create_app(config)

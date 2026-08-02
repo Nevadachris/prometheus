@@ -368,7 +368,7 @@ identity_mutation, summary) with inputs and outputs recorded.
   `retrieve_recent` dropped valence and truncated before sorting; `SemanticMemory`
   opened its SQLite connection thread-bound.
 
-### Phase 5 — Safety rails (the in-repo half of containment) [STATUS: NOT STARTED]
+### Phase 5 — Safety rails (the in-repo half of containment) [STATUS: COMPLETE]
 
 - **Action rate limiter:** configurable max meaningful tool actions per
   rolling hour (default 60), using the existing meaningful_tools set. On
@@ -395,7 +395,24 @@ identity_mutation, summary) with inputs and outputs recorded.
 - OPERATIONS.md exists and matches the code.
 - Hard Constraints re-read; no violations.
 
-**State delta:** _(appended by the completing session — ≤5 lines)_
+**State delta:**
+- `prometheus/core/safety.py`: `MEANINGFUL_TOOLS` (hoisted from the loop, now shared
+  with the circuit breaker) + `ActionRateLimiter` (rolling window, persisted in
+  `LoopSnapshot.action_rate_window`) + `KillFile` (fail-closed, carries the watchdog's
+  note); new `safety` config block.
+- Loop: every decision path passes one rate-limit choke point — a breach substitutes a
+  forced REST with `parse_path="rate_limited_rest"` (the breaker included); `data/STOP`
+  is checked at tick start AND at boot, snapshotting (`reason="kill_file"`) and halting
+  the loop + background mind while the API stays up. Events `safety.rate_limited` /
+  `.kill_file`; `GET /api/safety`; state carries `halted_by_kill_file`.
+- `prometheus/tools/audit.py`: `audit_net_request` emits `net_request` with the full URL
+  BEFORE each request in `web_fetch`, `api_call` and all three `web_search` providers
+  (headers/bodies never logged); `_startup` wires the sink, asserted by test.
+- `docs/OPERATIONS.md`: Tailscale ACLs, vLLM binding + API-key auth, SSH forced command,
+  `vzdump`, watchdog, off-box log shipping, the in-repo rails, and the persistent
+  prompt-injection risk class with its mitigations.
+- `tests/test_safety.py` (65 tests, incl. review mode end-to-end through its API and
+  AST containment checks); suite is 725 green.
 
 ### Phase 6 — Say true things (docs, hygiene, analysis, UI) [STATUS: NOT STARTED]
 
