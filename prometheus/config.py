@@ -28,6 +28,31 @@ def _interpolate_env_vars(value: Any) -> Any:
     return value
 
 
+class BackgroundLLMConfig(BaseModel):
+    """Overrides pointing the background mind at its own inference endpoint.
+
+    The architecture runs two independent single-GPU vLLM instances: the
+    foreground mind (thoughts, decisions, chat) on the primary endpoint and the
+    background mind (dreams, consolidation, identity reflection, summaries) on
+    the secondary one, so a slow dream never blocks a tick.
+
+    Every field is optional and means "inherit from the primary `llm` block".
+    Leaving the whole block unset means the background mind shares the
+    foreground provider — the fallback the build plan specifies.
+    """
+
+    provider: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
+    temperature: float | None = None
+    max_tokens: int | None = None
+    timeout: float | None = None
+    num_ctx: int | None = None
+    keep_alive: str | None = None
+    prewarm: bool | None = None
+
+
 class LLMConfig(BaseModel):
     """LLM provider configuration."""
 
@@ -38,6 +63,10 @@ class LLMConfig(BaseModel):
     temperature: float = 0.8
     max_tokens: int = 4096
     timeout: float = 30.0
+
+    background: BackgroundLLMConfig | None = None
+    """Secondary endpoint for the background mind. None = share the primary
+    provider. See `resolve_background_llm_config`."""
 
     # Local-model (Ollama) robustness knobs. Ignored by cloud providers that
     # don't use them, so they're safe to leave set when switching providers.
@@ -57,6 +86,30 @@ class LLMConfig(BaseModel):
     prewarm: bool = False
     """Issue a tiny generation at startup to load the model into VRAM, so the
     first real tick doesn't time out on a cold load."""
+
+
+def resolve_background_llm_config(llm: LLMConfig) -> LLMConfig:
+    """Resolve the background mind's LLM config from the primary block.
+
+    Field-level inheritance: a background block that names only `base_url` and
+    `model` keeps the primary's temperature, timeout and robustness knobs. An
+    absent block resolves to the primary config itself, so a single-endpoint
+    deployment needs no extra configuration.
+
+    Args:
+        llm: The primary `llm` config block.
+
+    Returns:
+        A standalone `LLMConfig` for the background endpoint.
+    """
+    resolved = llm.model_copy(deep=True)
+    overrides = resolved.background
+    resolved.background = None
+    if overrides is None:
+        return resolved
+    for field, value in overrides.model_dump(exclude_none=True).items():
+        setattr(resolved, field, value)
+    return resolved
 
 
 class DriveConfig(BaseModel):
@@ -204,6 +257,100 @@ class GoalsConfig(BaseModel):
     competence drive is active — high competence deepens rather than wanders."""
 
 
+class BackgroundConfig(BaseModel):
+    """The background mind — a default-mode network on its own cadence.
+
+    A separate asyncio task with its own LLM handle that dreams, consolidates
+    episodes into the knowledge graph, reflects on identity, and compresses old
+    memories. It never touches tools, shell, or the network beyond its own
+    inference endpoint: it is a mind, not an agent.
+
+    Cadence knobs are counted in background *cycles*, not consciousness ticks —
+    the background mind runs on wall-clock time so its work never couples to
+    how fast the foreground happens to be thinking.
+    """
+
+    enabled: bool = True
+    """Whether the background mind runs at all. False leaves the foreground
+    loop completely unchanged."""
+
+    cycle_interval: float = 180.0
+    """Seconds between background cycles."""
+
+    start_delay: float = 30.0
+    """Seconds to wait after boot before the first cycle, so the entity has
+    lived a little before its background mind starts interpreting it."""
+
+    dream_every_cycles: int = 2
+    """Compose a dream every N cycles (0 disables scheduled dreams; a high rest
+    drive can still request one)."""
+
+    consolidate_every_cycles: int = 3
+    """Extract concepts/relations into the knowledge graph every N cycles."""
+
+    identity_every_cycles: int = 8
+    """Reflect on identity every M cycles — the plan's slowest, most
+    consequential background rhythm."""
+
+    summarize_every_cycles: int = 12
+    """Compress old episodes into summary episodes every N cycles."""
+
+    dream_source_episodes: int = 20
+    """How many recent episodes a dream draws from."""
+
+    dream_importance: float = 0.4
+    """Importance of a stored dream episode — low-moderate, so dreams are
+    retrievable without outranking lived experience."""
+
+    consolidation_episodes: int = 20
+    """Recent episodes fed to one semantic-consolidation pass."""
+
+    max_concepts_per_cycle: int = 10
+    """Cap on concepts written per consolidation pass."""
+
+    max_relations_per_cycle: int = 12
+    """Cap on relations written per consolidation pass."""
+
+    knowledge_facts_in_prompt: int = 5
+    """Graph facts surfaced in the foreground prompt's knowledge section. 0
+    disables the read path (which would re-orphan semantic memory)."""
+
+    knowledge_concepts_in_prompt: int = 6
+    """Concepts surfaced alongside those facts."""
+
+    identity_episodes: int = 30
+    """Recent episodes analyzed by one identity-reflection pass."""
+
+    max_trait_drift: float = 0.02
+    """Hard cap on how far one reflection pass may drift a single Big Five
+    trait. Identity changes over weeks, not in one pass."""
+
+    max_interests_per_pass: int = 2
+    """Cap on interests added per reflection pass."""
+
+    max_values_per_pass: int = 1
+    """Cap on values added per reflection pass — values should be rarer and
+    heavier than interests."""
+
+    summary_age_seconds: float = 3600.0
+    """Only episodes older than this are candidates for compression."""
+
+    summary_min_episodes: int = 30
+    """Minimum eligible old episodes before a summary pass runs at all."""
+
+    summary_batch_size: int = 20
+    """Episodes compressed into one summary episode."""
+
+    summary_importance: float = 0.55
+    """Importance of a summary episode — above a dream, since it stands in for
+    many real experiences."""
+
+    delete_compressed_episodes: bool = True
+    """Delete the originals a summary replaces (that is what keeps retrieval
+    sharp). Their full content is recorded in the `background.summary` event
+    first, so the JSONL log remains the forensic record."""
+
+
 class PersistenceConfig(BaseModel):
     """Self-state persistence configuration.
 
@@ -281,6 +428,7 @@ class PrometheusConfig(BaseModel):
     consciousness: ConsciousnessConfig = Field(default_factory=ConsciousnessConfig)
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
     goals: GoalsConfig = Field(default_factory=GoalsConfig)
+    background: BackgroundConfig = Field(default_factory=BackgroundConfig)
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

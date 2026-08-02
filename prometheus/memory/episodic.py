@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any
+from typing import Any, Iterable
 
 import chromadb
 from pydantic import BaseModel, Field
@@ -190,37 +190,84 @@ class EpisodicMemory:
             pass
         return None
 
-    async def retrieve_recent(self, limit: int = 10) -> list[dict[str, Any]]:
+    async def retrieve_recent(
+        self,
+        limit: int = 10,
+        exclude_sources: Iterable[str] = (),
+    ) -> list[dict[str, Any]]:
         """Retrieve the most recent episodes.
 
         Args:
             limit: Maximum number of results.
+            exclude_sources: Episode sources to leave out (e.g. "dream",
+                "summary" when gathering lived experience for the background
+                mind to work on).
 
         Returns:
             List of recent episodes sorted by timestamp (newest first).
         """
+        episodes = self._all_episodes(exclude_sources)
+        episodes.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+        return episodes[:limit]
+
+    async def retrieve_oldest(
+        self,
+        limit: int = 20,
+        older_than: float | None = None,
+        exclude_sources: Iterable[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Retrieve the oldest episodes — the compression candidates.
+
+        Args:
+            limit: Maximum number of results.
+            older_than: Only return episodes with a timestamp below this.
+            exclude_sources: Episode sources to leave out.
+
+        Returns:
+            List of episodes sorted by timestamp (oldest first).
+        """
+        episodes = self._all_episodes(exclude_sources)
+        if older_than is not None:
+            episodes = [e for e in episodes if e.get("timestamp", 0) < older_than]
+        episodes.sort(key=lambda x: x.get("timestamp", 0))
+        return episodes[:limit]
+
+    def _all_episodes(
+        self, exclude_sources: Iterable[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Fetch every episode as a plain dict.
+
+        ChromaDB has no ORDER BY, so ordering has to happen here — and it has
+        to happen over the WHOLE collection. Fetching a truncated page first
+        and sorting that (what this did before) returns whatever rows Chroma
+        happened to hand back, which is not the newest ones once the collection
+        outgrows the page.
+        """
+        excluded = set(exclude_sources)
         try:
-            # Get all and sort by timestamp — ChromaDB doesn't support ORDER BY
-            results = self._collection.get(
-                limit=limit * 3,  # Fetch extra to account for sorting
-            )
+            results = self._collection.get()
         except Exception:
             return []
 
-        episodes = []
+        episodes: list[dict[str, Any]] = []
         if results and results["ids"]:
+            metadatas = results.get("metadatas") or []
+            documents = results.get("documents") or []
             for i, doc_id in enumerate(results["ids"]):
-                meta = results["metadatas"][i] if results["metadatas"] and i < len(results["metadatas"]) else {}
+                meta = metadatas[i] if i < len(metadatas) and metadatas[i] else {}
+                if meta.get("source", "") in excluded:
+                    continue
                 episodes.append({
                     "id": doc_id,
-                    "content": results["documents"][i] if results["documents"] and i < len(results["documents"]) else "",
+                    "content": documents[i] if i < len(documents) else "",
                     "timestamp": meta.get("timestamp", 0),
                     "emotion_tag": meta.get("emotion_tag", ""),
+                    "emotional_valence": meta.get("emotional_valence", 0),
+                    "emotional_arousal": meta.get("emotional_arousal", 0),
                     "importance": meta.get("importance", 0),
+                    "source": meta.get("source", ""),
                 })
-
-        episodes.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
-        return episodes[:limit]
+        return episodes
 
     async def update_importance(self, episode_id: str, new_importance: float) -> None:
         """Update the importance score of an episode.

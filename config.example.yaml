@@ -22,6 +22,22 @@ llm:
   decision_temperature: 0.2           # low temp for structured decisions (reliable JSON)
   prewarm: true                       # load the model at startup so the first tick doesn't time out
 
+  # ── Background mind endpoint (optional) ──
+  # The background mind (dreams, semantic consolidation, identity reflection,
+  # summarization) runs on its own inference endpoint so a long dream never
+  # occupies the endpoint a tick is waiting on. The target deployment is two
+  # INDEPENDENT single-GPU vLLM instances — never tensor-parallel across them.
+  #
+  # Every field below is optional and inherits from the primary block above;
+  # omitting the whole `background:` block makes the background mind share the
+  # foreground provider (still a real model, just one GPU).
+  #
+  # background:
+  #   base_url: "http://<inference-host>:8001/v1"   # the SECOND vLLM instance
+  #   model: "qwen3-coder:30b"
+  #   temperature: 0.9                              # dreams want more drift
+  #   timeout: 600.0                                # nothing waits on this
+
   # ── Cloud alternatives (swap provider/model/api_key) ──
   # provider: "anthropic"
   # model: "claude-opus-4-20250514"   # opus for quality, claude-sonnet-4-20250514 for cost
@@ -140,6 +156,48 @@ goals:
   pause_cooldown_ticks: 30            # paused goals become eligible again after this
   max_pauses_before_abandon: 3        # paused this many times -> abandoned
   competence_deepen_boost: 1.5        # high competence deepens the most-invested goal
+
+# ─── Background Mind (the default-mode network) ──────────────────────────────
+# A second asyncio task with its own LLM handle that runs beside the loop and
+# never inside it. It dreams, distills experience into the knowledge graph,
+# revises identity, and compresses old memories. It has NO tools and no network
+# reach beyond its own inference endpoint: it is a mind, not an agent.
+#
+# Cadences are counted in background CYCLES (wall-clock), not consciousness
+# ticks, so background work never couples to how fast the foreground thinks.
+# With cycle_interval 180s: a dream every ~6 min, consolidation every ~9 min,
+# identity reflection every ~24 min, a summary pass every ~36 min.
+background:
+  enabled: true                       # false leaves the foreground unchanged
+  cycle_interval: 180.0               # seconds between background cycles
+  start_delay: 30.0                   # live a little before interpreting it
+
+  dream_every_cycles: 2               # 0 = no scheduled dreams (rest can still ask)
+  consolidate_every_cycles: 3         # episodes -> knowledge graph
+  identity_every_cycles: 8            # the slowest, most consequential rhythm
+  summarize_every_cycles: 12          # compress old episodes
+
+  dream_source_episodes: 20           # recent episodes a dream draws from
+  dream_importance: 0.4               # low-moderate: retrievable, not dominant
+
+  consolidation_episodes: 20          # episodes per consolidation pass
+  max_concepts_per_cycle: 10
+  max_relations_per_cycle: 12
+  knowledge_concepts_in_prompt: 6     # read path back into foreground prompts
+  knowledge_facts_in_prompt: 5        # 0 here re-orphans semantic memory
+
+  identity_episodes: 30               # episodes per identity-reflection pass
+  max_trait_drift: 0.02               # hard cap per trait per pass
+  max_interests_per_pass: 2
+  max_values_per_pass: 1              # values are rarer and heavier
+
+  summary_age_seconds: 3600.0         # only episodes older than this compress
+  summary_min_episodes: 30            # below this, no summary pass runs
+  summary_batch_size: 20              # episodes folded into one summary
+  summary_importance: 0.55            # stands in for many real experiences
+  delete_compressed_episodes: true    # what actually keeps retrieval sharp;
+                                      # originals are written to the JSONL
+                                      # `background.summary` event first
 
 # ─── Self-State Persistence ──────────────────────────────────────────────────
 # The entity's mutable self — drive levels and satisfaction timestamps, the

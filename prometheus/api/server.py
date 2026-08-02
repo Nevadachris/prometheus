@@ -15,7 +15,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from prometheus.config import PrometheusConfig
+from prometheus.config import PrometheusConfig, resolve_background_llm_config
 from prometheus.core.consciousness import ConsciousnessLoop
 from prometheus.core.drives import DriveSystem
 from prometheus.core.emotions import EmotionSystem
@@ -47,6 +47,8 @@ class PrometheusApp:
         self.consciousness: ConsciousnessLoop | None = None
         self.event_bus: EventBus | None = None
         self.event_logger: EventLogger | None = None
+        self.llm: Any = None
+        self.background_llm: Any = None
         self.app = self._create_app()
 
     def _create_app(self) -> FastAPI:
@@ -93,10 +95,29 @@ class PrometheusApp:
         self.event_bus = EventBus(namespace="prometheus")
         self.event_logger = EventLogger(log_path=config.logging.event_log_path)
 
-        # LLM provider
+        # LLM providers. The foreground mind (thoughts, decisions, chat) and
+        # the background mind (dreams, consolidation, identity reflection) get
+        # separate handles so a long background generation cannot occupy the
+        # endpoint the loop is waiting on. With no `llm.background` block
+        # configured the two resolve to the same settings, and one provider is
+        # shared rather than two being opened against one endpoint.
         llm = create_provider(config.llm)
+        self.llm = llm
         if config.llm.prewarm:
             await self._prewarm_llm(llm)
+
+        background_llm = llm
+        if config.llm.background is not None:
+            background_config = resolve_background_llm_config(config.llm)
+            background_llm = create_provider(background_config)
+            logger.info(
+                "Background mind endpoint: %s (%s)",
+                background_config.base_url or "provider default",
+                background_config.model,
+            )
+            if background_config.prewarm:
+                await self._prewarm_llm(background_llm, background_config.model)
+        self.background_llm = background_llm
 
         # Memory systems
         episodic = EpisodicMemory(db_path=config.memory.episodic_db_path)
@@ -139,18 +160,20 @@ class PrometheusApp:
             episodic_memory=episodic,
             semantic_memory=semantic,
             tool_registry=tool_registry,
+            background_llm=background_llm,
         )
 
         await self.consciousness.start()
         logger.info("Prometheus is alive.")
 
-    async def _prewarm_llm(self, llm: Any) -> None:
+    async def _prewarm_llm(self, llm: Any, model: str | None = None) -> None:
         """Issue a tiny generation so a local model loads into VRAM before the
         first real tick (which would otherwise risk a cold-load timeout)."""
         from prometheus.llm.base import Message, MessageRole
 
+        model = model or self.config.llm.model
         try:
-            logger.info("Pre-warming LLM (%s)...", self.config.llm.model)
+            logger.info("Pre-warming LLM (%s)...", model)
             await llm.generate(
                 [Message(role=MessageRole.USER, content="ping")],
                 max_tokens=1,
@@ -165,6 +188,20 @@ class PrometheusApp:
 
         if self.consciousness:
             await self.consciousness.stop()
+
+        # Close LLM handles. The background provider is only a distinct object
+        # when an `llm.background` block was configured; deduplicate so a
+        # shared provider is not closed twice.
+        providers = [self.llm]
+        if self.background_llm is not None and self.background_llm is not self.llm:
+            providers.insert(0, self.background_llm)
+        for provider in providers:
+            if provider is None:
+                continue
+            try:
+                await provider.close()
+            except Exception:
+                logger.warning("LLM provider close failed", exc_info=True)
 
         if self.event_logger:
             await self.event_logger.close()

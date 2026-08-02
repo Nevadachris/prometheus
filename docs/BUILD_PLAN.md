@@ -52,14 +52,18 @@ reflect the repo as of the most recent completed phase:
 
 1. **Self-referential awareness** — the internal monologue feeds forward into
    the next cognitive cycle rather than merely narrating it.
-   STATUS: partially built. Thoughts enter working memory and shape decisions.
+   STATUS: mostly built. Thoughts enter working memory and shape decisions, and
+   the background mind closes a second, slower loop: its dreams re-enter
+   working memory, and the concepts it distils out of the entity's own
+   experience are surfaced back into later prompts.
 2. **Temporal continuity** — persistent memory plus a self-narrative that
    connects past to present across sessions.
-   STATUS: mostly built. Drives, emotions, identity (narrative included),
-   working memory, the tick counter AND goals now survive a restart (SelfState
-   snapshots + the SQLite goal store); the previously active goal shapes the
-   first tick after reboot. But identity still never mutates, so the narrative
-   that persists is the one it booted with.
+   STATUS: built. Drives, emotions, identity, working memory, the tick counter
+   AND goals survive a restart (SelfState snapshots + the SQLite goal store);
+   the previously active goal shapes the first tick after reboot. Identity now
+   actually mutates: background reflection adds interests and values, rewrites
+   the self-narrative and drifts traits, so what persists across a restart is a
+   self that living has revised — not the one it first booted with.
 3. **Valenced experience** — things matter to it; outcomes have stakes that
    change future behavior.
    STATUS: mostly built. The PAD model colors prompts, and outcome valence now
@@ -67,11 +71,12 @@ reflect the repo as of the most recent completed phase:
    valence_history, which scales its selection weight — sustained frustration
    pauses a goal, repeated frustration abandons it, success reinforces it.
 4. **Intentionality** — it is curious ABOUT something, not just curious.
-   STATUS: built (foreground). Drives select goals with objects (title,
-   open questions, next actions, artifacts); goals shape thought, decision
-   and retrieval each think-tick; even the circuit breaker forces the goal's
-   own next action instead of hardcoded intent. Background-mind reflection on
-   goals arrives in Phase 4.
+   STATUS: built. Drives select goals with objects (title, open questions,
+   next actions, artifacts); goals shape thought, decision and retrieval each
+   think-tick; even the circuit breaker forces the goal's own next action
+   instead of hardcoded intent. The background mind now reflects on goal
+   progress too: it feeds identity reflection and keys semantic consolidation,
+   so what the entity pursues shapes what it comes to know and who it becomes.
 
 Your job is to build the missing three without breaking the one that works.
 When you face a judgment call this spec doesn't cover — and you will face
@@ -284,7 +289,7 @@ server will require one).
 
 **State delta:** _(appended by the completing session — ≤5 lines)_
 
-### Phase 4 — The background mind [STATUS: NOT STARTED]
+### Phase 4 — The background mind [STATUS: COMPLETE]
 
 > **Containment reminder:** the background mind gets NO tools and NO network
 > access beyond its own LLM endpoint. It reads and writes memory stores and
@@ -329,7 +334,23 @@ identity_mutation, summary) with inputs and outputs recorded.
 - Tests cover cadence, non-blocking behavior, and failure isolation.
 - Hard Constraints re-read; no violations.
 
-**State delta:** _(appended by the completing session — ≤5 lines)_
+**State delta:**
+- `prometheus/core/background.py`: `BackgroundCognition` — own asyncio task, own LLM
+  handle, per-phase failure isolation; dreams / semantic consolidation / identity
+  reflection (drift hard-capped at `max_trait_drift`) / session summaries, each on its
+  own cycle cadence, plus `request_dream` for off-cadence requests.
+- Dreams are LLM-composed (`DreamingEngine` gained an `llm`; the concatenation path
+  stays as fallback) and stored as `source="dream"` episodes; the rest drive now
+  *requests* a dream instead of awaiting one on the tick.
+- Read path restored: `SemanticMemory.recall_for_query` + `PromptBuilder`'s "What You
+  Know About This" section put consolidated concepts back into foreground prompts.
+- New config blocks `llm.background` (field-level inheritance via
+  `resolve_background_llm_config`) and `background`; events `background.cycle/.dream/
+  .consolidation/.summary/.identity_reflection/.phase_failed` plus one `identity.*`
+  event per mutation; `GET /api/background`.
+- `tests/test_background.py` (68 tests); suite is 590 green. Fixed in passing:
+  `retrieve_recent` dropped valence and truncated before sorting; `SemanticMemory`
+  opened its SQLite connection thread-bound.
 
 ### Phase 5 — Safety rails (the in-repo half of containment) [STATUS: NOT STARTED]
 

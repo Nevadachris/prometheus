@@ -20,6 +20,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from prometheus.config import PrometheusConfig, ConsciousnessConfig
+from prometheus.core.background import BackgroundCognition
 from prometheus.core.drives import DriveSystem
 from prometheus.core.emotions import (
     EmotionSystem,
@@ -121,6 +122,8 @@ class ConsciousnessLoop:
         tool_registry: ToolRegistry | None = None,
         self_state_store: SelfStateStore | None = None,
         goal_system: GoalSystem | None = None,
+        background_llm: LLMProvider | None = None,
+        background_cognition: BackgroundCognition | None = None,
     ) -> None:
         self._config = config
         self._consciousness_config = config.consciousness
@@ -147,9 +150,15 @@ class ConsciousnessLoop:
             importance_threshold=config.memory.importance_threshold,
             consolidation_interval=config.memory.consolidation_interval,
         )
+        # The background mind's LLM handle (secondary endpoint). None means it
+        # shares the foreground provider — dreams then still compose with a
+        # real model, just on the same GPU.
+        self._background_llm = background_llm or llm
         self._dreaming = DreamingEngine(
             episodic=self._episodic,
             semantic=self._semantic,
+            llm=self._background_llm,
+            dream_importance=config.background.dream_importance,
         )
 
         # LLM and prompt building
@@ -176,6 +185,28 @@ class ConsciousnessLoop:
             event_logger=event_logger,
             event_bus=event_bus,
         )
+
+        # Background mind — dreams, semantic consolidation, identity
+        # reflection and summarization on their own task and cadence. It runs
+        # beside the loop, never inside it: nothing here is ever awaited from a
+        # tick, and a background failure cannot reach the foreground.
+        self._background: BackgroundCognition | None = (
+            background_cognition
+            if background_cognition is not None
+            else BackgroundCognition(
+                config.background,
+                llm=self._background_llm,
+                episodic=self._episodic,
+                semantic=self._semantic,
+                identity=self._identity,
+                dreaming=self._dreaming,
+                goal_system=self._goals,
+                working_memory=self._working_memory,
+                event_bus=event_bus,
+                event_logger=event_logger,
+            )
+        )
+        self._current_knowledge: dict[str, Any] | None = None
 
         # Loop state
         self._tick_number: int = 0
@@ -235,6 +266,7 @@ class ConsciousnessLoop:
         self._is_running = True
         self._last_tick_time = time.time()
         self._task = asyncio.create_task(self._run())
+        await self._start_background_mind()
         logger.info(f"Consciousness loop started for {self._identity.name}")
         await self._event_bus.emit("consciousness.started", {
             "entity": self._identity.name,
@@ -245,6 +277,7 @@ class ConsciousnessLoop:
     async def stop(self) -> None:
         """Stop the consciousness loop, snapshotting self-state on the way out."""
         self._is_running = False
+        await self._stop_background_mind()
         if self._task:
             self._task.cancel()
             try:
@@ -270,6 +303,34 @@ class ConsciousnessLoop:
     def is_running(self) -> bool:
         """Whether the loop is currently running."""
         return self._is_running
+
+    # ── Background mind ───────────────────────────────────────────────────
+
+    @property
+    def background_mind(self) -> BackgroundCognition | None:
+        """The background mind, when one is attached."""
+        return self._background
+
+    async def _start_background_mind(self) -> None:
+        """Start the background task. A failure here must not stop the loop."""
+        if self._background is None:
+            return
+        try:
+            await self._background.start()
+        except Exception:
+            logger.exception(
+                "[background] failed to start; the foreground loop continues "
+                "without a background mind",
+            )
+
+    async def _stop_background_mind(self) -> None:
+        """Stop the background task. Never raises."""
+        if self._background is None:
+            return
+        try:
+            await self._background.stop()
+        except Exception:
+            logger.exception("[background] failed to stop cleanly")
 
     async def enqueue_message(self, role: str, content: str) -> None:
         """Add a message to the incoming queue.
@@ -659,20 +720,29 @@ class ConsciousnessLoop:
                 self._working_memory, emotions_dict,
             )
 
-        # Dreaming during rest
+        # Dreaming during rest. A dream is now a real LLM composition, so it
+        # is handed to the background mind rather than awaited on the tick —
+        # the rest drive asks for a dream, it does not pay for one. With no
+        # background mind running (disabled, or a bare loop in a test), the
+        # original inline path still applies.
         if (self._drives.get_drive("rest").value > 0.7
                 and not self._dreaming.is_dreaming):
-            dream = await self._dreaming.begin_dream_cycle()
-            if dream:
-                self._working_memory.add(
-                    f"[Dream] {dream.content[:150]}",
-                    item_type="thought",
-                    importance=0.4,
-                )
-                await self._event_bus.emit("consciousness.dream", {
-                    "content": dream.content,
-                    "themes": dream.themes,
-                })
+            if self._background is not None and self._background.is_running:
+                self._background.request_dream("rest_drive_high")
+            else:
+                dream = await self._dreaming.begin_dream_cycle()
+                if dream:
+                    self._working_memory.add(
+                        f"[Dream] {dream.content[:150]}",
+                        item_type="thought",
+                        importance=0.4,
+                    )
+                    await self._event_bus.emit("consciousness.dream", {
+                        "content": dream.content,
+                        "themes": dream.themes,
+                        "insights": dream.insights,
+                        "origin": dream.origin,
+                    })
 
         return state
 
@@ -850,12 +920,16 @@ class ConsciousnessLoop:
                 query_parts.append(content[:300])
 
         if not query_parts:
+            self._current_knowledge = None
             return []
+
+        query = "\n".join(query_parts)
+        self._current_knowledge = await self._recall_knowledge(query)
 
         try:
             emotional_filter = self._emotions.get_dict()
             memories = await self._episodic.retrieve(
-                query="\n".join(query_parts),
+                query=query,
                 emotional_filter=emotional_filter,
                 limit=5,
             )
@@ -863,6 +937,33 @@ class ConsciousnessLoop:
         except Exception:
             logger.debug("Memory retrieval failed, continuing without memories")
             return []
+
+    async def _recall_knowledge(self, query: str) -> dict[str, Any] | None:
+        """Pull knowledge-graph facts bearing on the current query.
+
+        The background mind writes concepts and relations into semantic memory;
+        this is the read side that puts them back in front of the foreground
+        mind. Failures degrade to no knowledge rather than taking a tick down.
+        """
+        cfg = self._config.background
+        if cfg.knowledge_facts_in_prompt <= 0 and cfg.knowledge_concepts_in_prompt <= 0:
+            return None
+        try:
+            knowledge = await self._semantic.recall_for_query(
+                query,
+                concept_limit=cfg.knowledge_concepts_in_prompt,
+                fact_limit=cfg.knowledge_facts_in_prompt,
+            )
+        except Exception:
+            logger.debug("Knowledge recall failed, continuing without it")
+            return None
+        if not knowledge.get("concepts") and not knowledge.get("facts"):
+            return None
+        logger.debug(
+            "[background] knowledge recalled concepts=%d facts=%d",
+            len(knowledge.get("concepts", [])), len(knowledge.get("facts", [])),
+        )
+        return knowledge
 
     # ── Think ─────────────────────────────────────────────────────────────
 
@@ -1482,6 +1583,7 @@ class ConsciousnessLoop:
             active_goal=self._goals.get_goal_context(
                 expression_active=self._drives.get_drive("expression").is_active,
             ),
+            knowledge=self._current_knowledge,
         )
 
     def _calculate_tick_rate(self) -> float:

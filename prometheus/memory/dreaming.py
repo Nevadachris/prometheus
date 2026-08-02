@@ -6,18 +6,48 @@ During rest phases (when the rest drive is high), the dreaming engine:
 - Consolidates important memories to semantic memory
 - Generates novel combinations ("dreams")
 - Strengthens or prunes memory connections
+
+A dream is composed by the background mind's LLM when one is attached, and
+stored back as an episode (`source="dream"`) so dreams become retrievable
+memories rather than a write-only side channel. With no LLM — or when the call
+fails — composition falls back to the original connector-phrase concatenation,
+the same two-tier defense the decision engine and goal spawner use. Which path
+produced a dream is recorded in `Dream.origin`.
 """
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 from typing import Any
 
 from pydantic import BaseModel, Field
 
-from prometheus.memory.episodic import EpisodicMemory
+from prometheus.llm.base import LLMProvider, Message, MessageRole
+from prometheus.memory.episodic import EpisodicMemory, Episode
 from prometheus.memory.semantic import SemanticMemory, Concept, Relation
+
+logger = logging.getLogger(__name__)
+
+# Episode sources the background mind's own output writes back. Excluded from
+# dream input so dreams stay grounded in lived experience instead of recursing
+# on previous dreams and summaries.
+DERIVED_SOURCES: tuple[str, ...] = ("dream", "summary")
+
+DREAM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "content": {"type": "string"},
+        "themes": {"type": "array", "items": {"type": "string"}},
+        "insights": {"type": "array", "items": {"type": "string"}},
+        "emotional_tone": {
+            "type": "string",
+            "enum": ["positive", "negative", "neutral"],
+        },
+    },
+    "required": ["content", "themes"],
+}
 
 
 class Dream(BaseModel):
@@ -29,6 +59,12 @@ class Dream(BaseModel):
     emotional_tone: str = "neutral"
     timestamp: float = Field(default_factory=time.time)
     insights: list[str] = Field(default_factory=list)
+    origin: str = "concatenation_fallback"
+    """Provenance — how this dream was composed (`llm_composed` /
+    `concatenation_fallback`). The dream-layer analogue of a decision's
+    `parse_path`."""
+    episode_id: str | None = None
+    """ID of the episode this dream was stored as, when storage succeeded."""
 
 
 class DreamingEngine:
@@ -43,9 +79,13 @@ class DreamingEngine:
         self,
         episodic: EpisodicMemory,
         semantic: SemanticMemory,
+        llm: LLMProvider | None = None,
+        dream_importance: float = 0.4,
     ) -> None:
         self._episodic = episodic
         self._semantic = semantic
+        self._llm = llm
+        self._dream_importance = dream_importance
         self._recent_dreams: list[Dream] = []
         self._is_dreaming: bool = False
         self._dream_count: int = 0
@@ -55,18 +95,33 @@ class DreamingEngine:
         """Whether the engine is currently in a dream cycle."""
         return self._is_dreaming
 
-    async def begin_dream_cycle(self) -> Dream | None:
+    @property
+    def has_llm(self) -> bool:
+        """Whether a background LLM is attached for real dream composition."""
+        return self._llm is not None
+
+    async def begin_dream_cycle(self, source_limit: int = 20) -> Dream | None:
         """Start a dream cycle by replaying and combining recent memories.
+
+        Args:
+            source_limit: How many recent episodes to draw the dream from.
 
         Returns:
             A Dream if one was generated, None if insufficient memories.
         """
         self._is_dreaming = True
-
-        # Get recent episodes to replay
-        recent = await self._episodic.retrieve_recent(limit=20)
-        if len(recent) < 2:
+        try:
+            return await self._dream(source_limit)
+        finally:
             self._is_dreaming = False
+
+    async def _dream(self, source_limit: int) -> Dream | None:
+        """Compose one dream. Wrapped by `begin_dream_cycle`'s state handling."""
+        # Get recent episodes to replay
+        recent = await self._episodic.retrieve_recent(
+            limit=source_limit, exclude_sources=DERIVED_SOURCES,
+        )
+        if len(recent) < 2:
             return None
 
         # Extract themes from recent memories
@@ -75,11 +130,7 @@ class DreamingEngine:
         # Select memories to combine (weighted by importance and emotional intensity)
         selected = self._select_memories_for_dream(recent)
         if len(selected) < 2:
-            self._is_dreaming = False
             return None
-
-        # Generate dream content by combining memory elements
-        dream_content = self._combine_memories(selected)
 
         # Determine emotional tone from source memories
         avg_valence = sum(m.get("emotional_valence", 0) for m in selected) / len(selected)
@@ -90,12 +141,7 @@ class DreamingEngine:
         else:
             tone = "neutral"
 
-        dream = Dream(
-            content=dream_content,
-            source_memories=[m.get("id", "") for m in selected],
-            themes=themes,
-            emotional_tone=tone,
-        )
+        dream = await self._compose(selected, themes, tone)
 
         self._recent_dreams.append(dream)
         self._dream_count += 1
@@ -104,8 +150,144 @@ class DreamingEngine:
         if len(self._recent_dreams) > 50:
             self._recent_dreams = self._recent_dreams[-50:]
 
-        self._is_dreaming = False
+        await self._store_dream_episode(dream, importance=self._dream_importance)
         return dream
+
+    async def _compose(
+        self,
+        selected: list[dict[str, Any]],
+        themes: list[str],
+        tone: str,
+    ) -> Dream:
+        """Compose dream content: background LLM first, concatenation second."""
+        source_ids = [m.get("id", "") for m in selected]
+
+        if self._llm is not None:
+            try:
+                result = await self._llm.generate_structured(
+                    self._build_dream_messages(selected, themes),
+                    schema=DREAM_SCHEMA,
+                )
+                dream = self._dream_from_result(result, source_ids, themes, tone)
+                if dream is not None:
+                    return dream
+                logger.warning(
+                    "[background] dream composition returned an unusable "
+                    "payload; falling back to concatenation",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[background] dream composition failed (%s); falling back "
+                    "to concatenation", exc,
+                )
+
+        return Dream(
+            content=self._combine_memories(selected),
+            source_memories=source_ids,
+            themes=themes,
+            emotional_tone=tone,
+            origin="concatenation_fallback",
+        )
+
+    def _build_dream_messages(
+        self, selected: list[dict[str, Any]], themes: list[str],
+    ) -> list[Message]:
+        """Build the LLM messages that turn episodes into a dream."""
+        fragments = "\n".join(
+            f"  - [{m.get('emotion_tag') or 'neutral'}] {str(m.get('content', ''))[:300]}"
+            for m in selected
+        )
+        theme_line = ", ".join(themes[:6]) if themes else "none obvious"
+        system = (
+            "You are the sleeping mind of an autonomous digital entity. You "
+            "recombine the day's memories the way dreams do: associatively, "
+            "compressing and distorting, finding connections waking thought "
+            "missed. You are not narrating or summarizing — you are dreaming."
+        )
+        user = (
+            f"Memory fragments from your recent experience:\n{fragments}\n\n"
+            f"Recurring words across those memories: {theme_line}\n\n"
+            "Compose ONE dream from these fragments. Respond with JSON only:\n"
+            '{"content": "the dream itself, 3-6 sentences, first person, '
+            'present tense", '
+            '"themes": ["theme", ...], '
+            '"insights": ["a connection between these memories you had not '
+            'noticed", ...], '
+            '"emotional_tone": "positive"|"negative"|"neutral"}\n\n'
+            "Rules:\n"
+            "- content blends at least two fragments into one scene\n"
+            "- 1-5 themes, short noun phrases\n"
+            "- 0-3 insights; each must be something the fragments actually "
+            "support, not invented fact\n"
+        )
+        return [
+            Message(role=MessageRole.SYSTEM, content=system),
+            Message(role=MessageRole.USER, content=user),
+        ]
+
+    def _dream_from_result(
+        self,
+        result: dict[str, Any],
+        source_ids: list[str],
+        fallback_themes: list[str],
+        fallback_tone: str,
+    ) -> Dream | None:
+        """Validate a structured dream payload into a Dream, or None."""
+        if not isinstance(result, dict):
+            return None
+        content = str(result.get("content") or "").strip()
+        if not content:
+            return None
+
+        def _strings(key: str, cap: int) -> list[str]:
+            raw = result.get(key)
+            if not isinstance(raw, list):
+                return []
+            return [str(v).strip() for v in raw if str(v).strip()][:cap]
+
+        themes = _strings("themes", 5) or fallback_themes
+        tone = str(result.get("emotional_tone") or "").strip().lower()
+        if tone not in ("positive", "negative", "neutral"):
+            tone = fallback_tone
+
+        return Dream(
+            content=content[:2000],
+            source_memories=source_ids,
+            themes=themes,
+            emotional_tone=tone,
+            insights=_strings("insights", 3),
+            origin="llm_composed",
+        )
+
+    async def _store_dream_episode(
+        self, dream: Dream, importance: float = 0.4,
+    ) -> str | None:
+        """Store a dream as an episode so it becomes a retrievable memory.
+
+        Low-moderate importance: dreams should surface in recall without
+        outranking things that actually happened. Storage failure is logged and
+        swallowed — a lost dream must never take the caller down.
+        """
+        valence = {"positive": 0.4, "negative": -0.4}.get(dream.emotional_tone, 0.0)
+        insight_text = (
+            "\nInsights: " + "; ".join(dream.insights) if dream.insights else ""
+        )
+        episode = Episode(
+            content=f"[Dream] {dream.content}{insight_text}",
+            timestamp=dream.timestamp,
+            emotion_tag=dream.emotional_tone,
+            emotional_valence=valence,
+            emotional_arousal=0.2,
+            importance=importance,
+            source="dream",
+            associations=list(dream.source_memories),
+        )
+        try:
+            dream.episode_id = await self._episodic.store(episode)
+        except Exception:
+            logger.exception("[background] failed to store dream as an episode")
+            return None
+        return dream.episode_id
 
     async def extract_patterns(self) -> list[dict[str, Any]]:
         """Extract recurring patterns from recent episodic memories.
@@ -154,16 +336,26 @@ class DreamingEngine:
 
         return patterns
 
-    async def consolidate_to_semantic(self) -> int:
+    async def consolidate_to_semantic(self, limit: int = 20) -> int:
         """Extract knowledge from episodic memories and store in semantic memory.
 
         Looks for recurring topics and concepts across episodes and
         creates semantic memory entries for them.
 
+        This word-frequency pass is the background mind's fallback tier: it
+        runs when the LLM extraction in `BackgroundCognition` fails or returns
+        nothing usable, so a bad structured-output day still deposits *some*
+        structure rather than silently leaving the graph empty.
+
+        Args:
+            limit: How many recent episodes to mine.
+
         Returns:
             Number of new concepts/relations added.
         """
-        recent = await self._episodic.retrieve_recent(limit=20)
+        recent = await self._episodic.retrieve_recent(
+            limit=limit, exclude_sources=DERIVED_SOURCES,
+        )
         if not recent:
             return 0
 
@@ -335,12 +527,17 @@ class DreamingEngine:
         """Get a summary of the dreaming engine state."""
         return {
             "is_dreaming": self._is_dreaming,
+            "has_llm": self.has_llm,
             "total_dreams": self._dream_count,
             "recent_dream_count": len(self._recent_dreams),
             "recent_dreams": [
                 {
+                    "content": d.content[:400],
                     "themes": d.themes[:5],
+                    "insights": d.insights[:3],
                     "emotional_tone": d.emotional_tone,
+                    "origin": d.origin,
+                    "episode_id": d.episode_id,
                     "timestamp": d.timestamp,
                 }
                 for d in self._recent_dreams[-5:]
