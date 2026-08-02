@@ -33,6 +33,40 @@ def cli() -> None:
         help="Override server port",
     )
 
+    # Analyze command — the run statistics every observation writeup and the
+    # host-side watchdog are audited against (see docs/observations/README.md
+    # and docs/OPERATIONS.md). The computations live in `prometheus.analysis`;
+    # this is only the wrapper.
+    analyze_parser = subparsers.add_parser(
+        "analyze",
+        help="Compute a run's statistics from its JSONL event log",
+    )
+    analyze_parser.add_argument(
+        "event_log",
+        nargs="?",
+        default="logs/events.jsonl",
+        help="Path to the JSONL event log (default: logs/events.jsonl)",
+    )
+    analyze_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the full analysis as JSON instead of a text report",
+    )
+    analyze_parser.add_argument(
+        "--since",
+        default=None,
+        help=(
+            "Only analyze the last window of the log — a duration (90s, 30m, "
+            "4h, 2d) or an ISO-8601 timestamp. This is the watchdog's window."
+        ),
+    )
+    analyze_parser.add_argument(
+        "--series-points",
+        type=int,
+        default=60,
+        help="Maximum samples per drive trajectory (default: 60)",
+    )
+
     args = parser.parse_args()
 
     if args.command is None:
@@ -41,6 +75,52 @@ def cli() -> None:
 
     if args.command == "start":
         _start_server(args)
+    elif args.command == "analyze":
+        sys.exit(_analyze(args))
+
+
+def _analyze(args: argparse.Namespace) -> int:
+    """Run the analysis over an event log and print it.
+
+    Returns:
+        Process exit code — 0 on success, 1 when the log cannot be read.
+    """
+    import json
+    import time
+    from datetime import datetime
+
+    from prometheus.analysis import analyze_file, format_report, parse_duration
+
+    since: float | None = None
+    if args.since:
+        try:
+            since = time.time() - parse_duration(args.since)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+            except ValueError:
+                print(
+                    f"error: --since must be a duration (90s, 30m, 4h, 2d) or an "
+                    f"ISO-8601 timestamp, not {args.since!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            since = parsed.timestamp()
+
+    log_path = Path(args.event_log)
+    if not log_path.exists():
+        print(f"error: no such event log: {log_path}", file=sys.stderr)
+        return 1
+
+    analysis = analyze_file(
+        log_path, since=since, series_points=args.series_points,
+    )
+
+    if args.json:
+        print(json.dumps(analysis.model_dump(), indent=2, default=str))
+    else:
+        print(format_report(analysis))
+    return 0
 
 
 def _start_server(args: argparse.Namespace) -> None:

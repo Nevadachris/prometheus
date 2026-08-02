@@ -171,6 +171,39 @@ class Goal(BaseModel):
             "origin": self.origin,
         }
 
+    def panel_dict(self, valence_points: int = 20, preview: int = 3) -> dict[str, Any]:
+        """What the Observer's Goals panel shows for one goal.
+
+        `summary_dict` is the *event* shape — deliberately all counts, because
+        it is written into every goal event's before/after and must stay small.
+        This is the *display* shape: the same counters plus enough content to
+        show what the goal is actually about, and the valence series behind the
+        sparkline. Keys are additive, so a consumer of the summary keeps
+        working.
+        """
+        return {
+            **self.summary_dict(),
+            "description": self.description,
+            "questions": list(self.open_questions[:preview]),
+            "actions": [action.description for action in self.next_actions[:preview]],
+            "artifact_paths": list(self.artifacts[:preview]),
+            "valence_series": [
+                round(entry.valence, 4)
+                for entry in self.valence_history[-valence_points:]
+            ],
+            "progress_recent": [
+                {
+                    "tick_number": entry.tick_number,
+                    "timestamp": entry.timestamp,
+                    "note": entry.note,
+                }
+                for entry in self.progress_log[-preview:]
+            ],
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "last_selected_tick": self.last_selected_tick,
+        }
+
 
 class GoalSelection(BaseModel):
     """Why a goal won selection this tick — logged so selection is auditable."""

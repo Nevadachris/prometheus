@@ -798,3 +798,183 @@ tick → the `goal.status_changed` event carries before/after. The rejection pat
 and the "pending goals hold a slot against `max_active_goals`" property (Phase
 2's anti-amplifier decision) are covered the same way. No production code
 changed, which is the outcome that verification was supposed to produce.
+
+---
+
+## Phase 6 — Say true things (docs, hygiene, analysis, UI)
+
+### The analysis module owns the statistics; the CLI is a wrapper, and so is the watchdog
+
+The phase asks for `prometheus analyze` "as an importable module with a thin CLI
+wrapper, so the host-side watchdog can reuse the same computations". I took that
+literally in both directions. `prometheus/analysis.py` holds every computation
+and returns a pydantic `RunAnalysis`; `main.py` adds argument parsing and
+printing and nothing else; and OPERATIONS.md's watchdog script — which Phase 5
+wrote as a `grep` with a "replace this once the module exists" note — now calls
+`prometheus analyze --since 30m --json` and thresholds on the same fields the
+run reports print. The reason this matters beyond DRY: a watchdog with its own
+definition of "too busy" will eventually disagree with the paper that says the
+night was normal, and there is no way to tell which one was wrong. One
+implementation means the brake fires on the number the report shows. The
+heartbeat check stayed a `stat` on the log file, deliberately — the one check
+that must work when the package itself is broken cannot import the package.
+
+### Absent statistics are reported as absent, never as zero
+
+`forced_action_rate` is `None` on a run with no decisions, not `0.0`;
+`failure_rate` is `None` when nothing was graded; a log with no ticks says so in
+`warnings` rather than rendering a report full of zeros. The failure mode being
+avoided is the one this whole phase is about: a number that reads as a finding
+("the forced-action rate was zero!") when it is really an absence of data. The
+same principle drives the `warnings` list — unparseable lines, missing
+`parse_path`, ungraded tool uses and a log with no timestamps are all surfaced
+in the report instead of silently shrinking the denominators.
+
+### Tool outcomes became a logged field, with a fallback for older logs
+
+Tool failure rates were computable only by string-matching `"Error:"` at the
+front of a tick's `result`, which is a formatting detail of `_act` masquerading
+as a data schema. `consciousness.tick` events now carry `tool_name` and
+`tool_success` explicitly. But `prometheus analyze` must stay able to read the
+v1-era logs the observation papers are written from, and those predate the
+field — so the analyzer falls back to the `Error:` prefix when `tool_success` is
+absent, and counts a use with neither as `unknown_outcome` rather than guessing.
+An added field plus a fallback keeps every historical run analyzable, which is
+the point of building the tool at all.
+
+### Mood is reported continuously; labels are reported second, and labelled as cuts
+
+`docs/observations/README.md` names bucket boundaries as one of three
+cross-cutting artifacts, so the analysis had to not commit the artifact itself.
+The report prints mean/median/stdev/range/p10/p90 for valence, arousal and
+dominance first, and the distribution of the loop's mood *strings* underneath a
+heading that says out loud they are threshold cuts of those values rather than
+measurements. Drive trajectories are in seconds since run start for the same
+reason — the second artifact is tick-rate coupling, and a trajectory indexed by
+tick silently changes shape when the cadence curve changes.
+
+### The transcript is entity-owned state, so it rides in the snapshot
+
+The phase says to "maintain a rolling conversation transcript and pass it
+through to `generate_chat_response`". I put the transcript in `LoopSnapshot`
+alongside the in-flight thought, which makes a conversation survive a restart.
+The reasoning is Phase 1's line about what belongs to the entity rather than to
+the process: what was said to it and what it said back is exactly the kind of
+lived state that made the baseline's restart amnesia feel like a stateless
+chatbot wearing a self. It is bounded by `consciousness.chat_history_turns`
+(default 20 turns), the bound is re-applied on restore so lowering the knob
+takes effect on the next boot rather than being pinned by an old snapshot, and
+the field is optional, so Phase-1..5 snapshots restore unchanged.
+
+### The entity answers the newest message, with the earlier ones as context
+
+`_think` previously answered `perceptions.new_messages[0]` and dropped the rest
+of a tick's messages from the prompt entirely. With a transcript that is no
+longer necessary: every message the tick drained joins the conversation, and the
+entity answers the *last* one with the others behind it. When two messages land
+in one tick — "wait, ignore that" followed by the real question — answering the
+first and never seeing the second is the wrong reading of both. Roles are
+normalized at append time (`assistant` for anything the entity said, `user` for
+anything said to it), because the prompt builder maps "not user" onto the
+assistant side, and an unnormalized role like `operator` would put a human's
+words into the entity's own mouth.
+
+### `panel_dict` is the display shape; `summary_dict` stays the event shape
+
+The Goals panel needs a goal's content — description, open questions, next
+actions, artifacts, recent progress, and the valence series behind the
+sparkline. `summary_dict()` is deliberately all counters because it is written
+into `state_before`/`state_after` on every goal event, and fattening it would
+fatten every event in the log. So `Goal.panel_dict()` adds the content on top of
+the summary for `GET /api/goals`, with previews capped and the valence series
+capped at 20 points. Additive keys mean anything reading the summary shape keeps
+working, and a test pins both halves.
+
+### The Observer's new panels are event-driven, with a slow poll as a floor
+
+Both panels read a REST endpoint and refresh when the WebSocket says the
+underlying thing changed — `goal.*` for the Goals panel, `background.*` and
+`identity.*` for the Background Mind feed, all newly forwarded by the WebSocket
+with the emitting subtype attached. A tick-driven poll with a 20–30 second floor
+sits underneath, so a missed event degrades to "stale for half a minute" rather
+than "stale until reload". The background mind's bus payloads were widened to
+carry a compact version of what each phase produced (the dream's text and
+themes, the concepts consolidated, a mutation's before/after and its motivating
+episode IDs); the JSONL event remains the full record. The identity payload
+carrying its episode IDs is Hard Constraint 5 reaching the UI: a self-revision
+shown without the evidence that motivated it is exactly the unauditable
+mutation the constraint forbids.
+
+### Pending goals open by default under review mode
+
+Cards are collapsed except the active goal — and, when review mode is on,
+pending ones. A pending goal is a request for a human decision, and approving a
+goal you have to click to read is not review. It is a small UI default that
+decides whether the operator's brake is actually used.
+
+### The three root PNGs were relocated and described as what they are
+
+Two of the three are not measurements. `tension_dance.png` and
+`convergence_visualization.png` carry real drive values in their legends but
+plot smooth sinusoids over a made-up time axis — illustrations, not logged
+trajectories; only `drive_state_analysis.png` is a state snapshot. They moved to
+`docs/images/` and the README says exactly that about each one, because a
+repository whose current phase is about distinguishing measurement from
+mechanism cannot ship three plots that look like run data without saying which
+ones aren't. They were kept rather than deleted (constraint 3), and they are
+deliberately NOT filed under `docs/observations/`, whose whole rule is that
+nothing appears there except operator-supplied measurements.
+
+### The observations README is a specification with no content of its own
+
+The phase forbids inventing numbers, results or observations, and the honest way
+to hold that line was to make the directory's README a spec: the required
+header (with the commit hash as the load-bearing field), the three epistemic
+statuses with the evidence each demands, the three cross-cutting artifact
+checks, and an inclusion checklist. It states what the v1 architecture did and
+did not have — from the baseline audit's verified findings, not from the runs —
+so a reader can tell which mechanisms existed when a number was measured. A test
+asserts the directory contains nothing but that README, so an invented paper
+cannot arrive quietly.
+
+### The README is tested where it can be
+
+"A technical reader who greps the code finds the README accurate" is a claim
+that decays with every commit, so `tests/test_docs.py` pins the parts a test can
+check: every local link resolves, every path cited in the implementation-status
+table exists, the provider list matches what `create_provider` can build, the
+tool list matches what `_startup` registers, no `prometheus` subcommand is
+advertised that the CLI does not implement, the removed overclaims stay removed
+(the old system-prompt phrase may appear exactly once, in the sentence saying it
+was removed), and the live system prompt itself makes no consciousness claim.
+The status table's "Not wired" rows are asserted too — a future session that
+wires procedural memory will have to update the README to make the suite pass,
+which is the intended trap.
+
+### Found dead, raised not fixed: procedural memory and the forgetting curve
+
+Beyond the baseline audit's list. `ProceduralMemory` is still instantiated by
+the loop and read by nothing — the baseline audit named it, no phase wired it,
+and wiring it now means designing what a "skill" is, when one is written and how
+it competes with the goal layer's next actions; that is a subsystem, not a
+small fix. `ConsolidationEngine.apply_forgetting()` — the Ebbinghaus retention
+decay over *stored* episodes — also has no caller: what actually runs is the
+importance threshold at consolidation time (low-importance working-memory items
+are dropped) plus the background mind's summary compression. Giving the
+forgetting curve a caller would change what the entity remembers over a long
+run, which is a measured mechanism and a cross-run version confound of exactly
+the sort this phase's observation framework warns about. Both are raised here
+and stated in the README's status table as *Not wired* / *Partial* rather than
+silently fixed or silently omitted, following the same reasoning Phase 3 applied
+to `consciousness.base_tick_rate`.
+
+### What the system prompt now claims
+
+"An autonomous digital entity with drives, memories, and continuity across
+sessions" — every noun in that sentence points at a module. The replaced version
+asserted "genuine inner experience", which is unfalsifiable, unnecessary, and
+the one claim the architecture cannot check about itself; the four signatures
+are a stronger frame precisely because each of them is a property you can go and
+verify in the code. A test in `test_prompt_builder.py` asserts the phrase cannot
+return, and another asserts the prompt contains no "conscious"/"sentient"
+language, because this is the kind of line that gets "improved" back.

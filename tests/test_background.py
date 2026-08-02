@@ -1572,3 +1572,87 @@ class TestHelpers:
         assert summary["totals"]["dreams"] == 1
         assert summary["last_cycle"]["cycle"] == 1
         assert summary["cadence"]["dream_every_cycles"] == 1
+
+
+class TestBusPayloadsForTheFeed:
+    """Phase 6: the Observer's Background Mind feed reads the bus, not the log.
+
+    The JSONL event stays the full record; the bus carries a compact version
+    with enough substance to render. A payload that shrinks back to
+    `{cycle, reason}` leaves the feed showing empty cards.
+    """
+
+    async def _bus_events(
+        self, background: BackgroundCognition, event_bus: EventBus,
+    ) -> dict[str, dict[str, Any]]:
+        received: dict[str, dict[str, Any]] = {}
+
+        async def handler(event: str, data: dict[str, Any]) -> None:
+            received[event] = data
+
+        await event_bus.on("background.*", handler)
+        await event_bus.on("identity.*", handler)
+        await background.run_cycle()
+        return received
+
+    async def test_dream_payload_carries_the_dream(
+        self, episodic, semantic, identity, event_logger, event_bus,
+    ) -> None:
+        await seed_episodes(episodic)
+        background = make_background(
+            episodic, semantic, identity, event_logger, event_bus,
+        )
+        received = await self._bus_events(background, event_bus)
+
+        dream = received["background.dream"]
+        assert dream["content"]
+        assert dream["origin"] in ("llm_composed", "concatenation_fallback")
+        assert "themes" in dream and "episode_id" in dream
+
+    async def test_consolidation_payload_carries_the_counts(
+        self, episodic, semantic, identity, event_logger, event_bus,
+    ) -> None:
+        await seed_episodes(episodic)
+        background = make_background(
+            episodic, semantic, identity, event_logger, event_bus,
+        )
+        received = await self._bus_events(background, event_bus)
+
+        consolidation = received["background.consolidation"]
+        assert consolidation["concepts_added"] >= 1
+        assert isinstance(consolidation["concept_names"], list)
+        assert consolidation["episode_count"] >= 1
+
+    async def test_identity_payload_carries_its_evidence(
+        self, episodic, semantic, identity, event_logger, event_bus,
+    ) -> None:
+        """Hard Constraint 5 reaches the UI: mutations arrive with episode IDs."""
+        await seed_episodes(episodic)
+        background = make_background(
+            episodic, semantic, identity, event_logger, event_bus,
+        )
+        received = await self._bus_events(background, event_bus)
+
+        mutations = {
+            event: data for event, data in received.items()
+            if event.startswith("identity.")
+        }
+        assert mutations, "identity reflection produced no mutation events"
+        for data in mutations.values():
+            assert data["field"]
+            assert data["episode_ids"]
+            assert "before" in data and "after" in data
+
+    async def test_phase_failure_payload_names_the_phase(
+        self, episodic, semantic, identity, event_logger, event_bus,
+    ) -> None:
+        await seed_episodes(episodic)
+        background = make_background(
+            episodic, semantic, identity, event_logger, event_bus,
+            llm=BackgroundLLM(fail_on=("identity",)),
+        )
+        received = await self._bus_events(background, event_bus)
+
+        failure = received["background.phase_failed"]
+        assert failure["phase"] == "identity_reflection"
+        assert "mock background failure" in failure["error"]

@@ -58,9 +58,10 @@ reflect the repo as of the most recent completed phase:
    experience are surfaced back into later prompts.
 2. **Temporal continuity** — persistent memory plus a self-narrative that
    connects past to present across sessions.
-   STATUS: built. Drives, emotions, identity, working memory, the tick counter
-   AND goals survive a restart (SelfState snapshots + the SQLite goal store);
-   the previously active goal shapes the first tick after reboot. Identity now
+   STATUS: built. Drives, emotions, identity, working memory, the tick counter,
+   the conversation transcript AND goals survive a restart (SelfState snapshots
+   + the SQLite goal store); the previously active goal shapes the first tick
+   after reboot and the entity remembers what was just said to it. Identity now
    actually mutates: background reflection adds interests and values, rewrites
    the self-narrative and drifts traits, so what persists across a restart is a
    self that living has revised — not the one it first booted with.
@@ -414,7 +415,7 @@ identity_mutation, summary) with inputs and outputs recorded.
 - `tests/test_safety.py` (65 tests, incl. review mode end-to-end through its API and
   AST containment checks); suite is 725 green.
 
-### Phase 6 — Say true things (docs, hygiene, analysis, UI) [STATUS: NOT STARTED]
+### Phase 6 — Say true things (docs, hygiene, analysis, UI) [STATUS: COMPLETE]
 
 - Rewrite the README around the four signatures, each with an honest
   implementation status, and ground the "Why" section in the project's actual
@@ -487,7 +488,23 @@ identity_mutation, summary) with inputs and outputs recorded.
   WebSocket stream.
 - Hard Constraints re-read; no violations.
 
-**State delta:** _(appended by the completing session — ≤5 lines)_
+**State delta:**
+- `prometheus/analysis.py` + `prometheus analyze <log>` (`--json` / `--since`): parse_path counts,
+  forced-action rate, goal-tagged decisions, wall-clock drive trajectories, continuous mood stats,
+  tool failure rates, background/identity/continuity/safety counts. Tick events now log
+  `tool_name`/`tool_success` (old logs fall back to the `Error:` prefix); OPERATIONS.md's watchdog calls it.
+- Chat history wired: a rolling transcript (`consciousness.chat_history_turns`, persisted in
+  `LoopSnapshot`) reaches `generate_chat_response`; the entity answers the newest message with the
+  rest behind it. The system prompt's "genuine inner experience" is now honest language.
+- README rewritten around the four signatures with an implementation-status table naming the dead
+  wiring; `PROJECT_SPEC.md` deleted; PNGs → `docs/images/` (two are illustrations, said so);
+  `docs/observations/README.md` is the taxonomy + header spec, with no invented content.
+- Observer UI: Goals panel (valence sparklines, approve/reject under review mode) and a live
+  Background Mind feed; the WebSocket forwards `goal.*` / `background.*` / `identity.*` / `safety.*`;
+  `Goal.panel_dict()` backs `GET /api/goals`. Verified in a browser against a live server.
+- `tests/test_analysis.py`, `test_chat_history.py`, `test_docs.py` plus API/background/prompt
+  additions; suite is 829 green. Raised, not fixed: `ProceduralMemory` and
+  `ConsolidationEngine.apply_forgetting()` still have no callers (see `docs/DECISIONS.md`).
 
 ## Engineering norms
 

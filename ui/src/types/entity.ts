@@ -62,6 +62,9 @@ export interface ConsciousnessState {
   dominant_drive: string | null;
   identity: IdentityModel;
   working_memory: string[];
+  active_goal_id: string | null;
+  active_goal_title: string | null;
+  halted_by_kill_file: boolean;
 }
 
 export interface IdentityModel {
@@ -132,6 +135,132 @@ export interface ActivityEntry {
   result?: string;
   timestamp: number;
   drive_satisfied?: string;
+}
+
+/** ── Goals: the intentionality layer ──────────────────────────────────── */
+
+export type GoalStatus = 'active' | 'paused' | 'pending' | 'completed' | 'abandoned';
+
+/** One goal as `GET /api/goals` returns it (`Goal.panel_dict()`). */
+export interface GoalSummary {
+  id: string;
+  title: string;
+  status: GoalStatus;
+  description: string;
+  motivation: Record<string, number>;
+  open_questions: number;
+  next_actions: number;
+  artifacts: number;
+  ticks_invested: number;
+  times_selected: number;
+  times_paused: number;
+  recent_valence: number;
+  origin: string;
+  questions: string[];
+  actions: string[];
+  artifact_paths: string[];
+  valence_series: number[];
+  progress_recent: { tick_number: number; timestamp: number; note: string }[];
+  created_at: number;
+  updated_at: number;
+  last_selected_tick: number;
+}
+
+export interface GoalsResponse {
+  goals: GoalSummary[];
+  count: number;
+  active_goal_id: string | null;
+  review_mode: boolean;
+  error?: string;
+}
+
+/** A `goal.*` event arriving over the WebSocket. */
+export interface GoalEvent {
+  id: string;
+  subtype: string;
+  goal_id: string;
+  title?: string;
+  status?: GoalStatus;
+  reason?: string;
+  timestamp: number;
+}
+
+export const GOAL_STATUS_COLORS: Record<GoalStatus, string> = {
+  active: '#10b981',
+  pending: '#f59e0b',
+  paused: '#6366f1',
+  completed: '#06b6d4',
+  abandoned: '#64748b',
+};
+
+/** ── Background mind: the second, slower loop ─────────────────────────── */
+
+export type BackgroundEntryKind =
+  | 'dream'
+  | 'consolidation'
+  | 'summary'
+  | 'identity_reflection'
+  | 'phase_failed'
+  | 'started'
+  | 'stopped'
+  | 'identity';
+
+/** One entry in the Background Mind feed, from a `background.*` or
+ *  `identity.*` event. */
+export interface BackgroundEntry {
+  id: string;
+  kind: BackgroundEntryKind;
+  subtype: string;
+  cycle: number;
+  timestamp: number;
+  origin?: string;
+  content?: string;
+  themes?: string[];
+  insights?: string[];
+  emotionalTone?: string;
+  conceptNames?: string[];
+  conceptsAdded?: number;
+  relationsAdded?: number;
+  episodeCount?: number;
+  mutationCount?: number;
+  kinds?: string[];
+  field?: string;
+  detail?: string;
+  before?: unknown;
+  after?: unknown;
+  episodeIds?: string[];
+  phase?: string;
+  error?: string;
+}
+
+/** `GET /api/background`. */
+export interface BackgroundState {
+  enabled: boolean;
+  running: boolean;
+  cycle_number?: number;
+  cycle_interval?: number;
+  has_llm?: boolean;
+  cadence?: {
+    dream_every_cycles: number;
+    consolidate_every_cycles: number;
+    identity_every_cycles: number;
+    summarize_every_cycles: number;
+  };
+  totals?: Record<string, number>;
+  last_cycle?: {
+    cycle: number;
+    duration_ms: number;
+    phases_run: string[];
+    phases_skipped: string[];
+    phases_failed: string[];
+  } | null;
+  recent_dreams?: { content: string; themes: string[]; timestamp: number }[];
+  knowledge_graph?: {
+    total_concepts: number;
+    total_relations: number;
+    categories?: Record<string, number>;
+  };
+  reason?: string;
 }
 
 export type DriveColorMap = Record<string, string>;

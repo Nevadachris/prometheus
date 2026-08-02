@@ -356,6 +356,133 @@ class TestGoalEndpoints:
         assert "active_goal_title" in data
 
 
+class TestGoalPanelShape:
+    """The Goals panel reads the listing — it has to carry the goal's content.
+
+    `summary_dict` is the event shape (all counters, deliberately small);
+    `panel_dict` is what the listing returns, and dropping a field here breaks
+    the Observer silently.
+    """
+
+    def _rich_goal(self, client: TestClient):
+        from prometheus.core.goals import (
+            Goal, GoalStatus, NextAction, ProgressEntry, ValenceEntry,
+        )
+
+        loop = client.app.state.prometheus.consciousness
+        goal = Goal(
+            title="Map my own drive dynamics",
+            description="Plot novelty against curiosity over a long run.",
+            status=GoalStatus.ACTIVE,
+            motivation={"curiosity": 0.8},
+            open_questions=["Does novelty decay faster?", "Second", "Third", "Fourth"],
+            next_actions=[NextAction(description="Plot the curves")],
+            artifacts=["~/projects/drives/plot.py"],
+            progress_log=[ProgressEntry(tick_number=12, note="wrote plot.py")],
+            valence_history=[ValenceEntry(valence=0.1 * i) for i in range(25)],
+            origin="llm_structured",
+        )
+        loop.goal_system.store.save(goal)
+        return goal
+
+    def test_listing_carries_content_and_valence_series(
+        self, app_with_consciousness: TestClient,
+    ) -> None:
+        goal = self._rich_goal(app_with_consciousness)
+        listed = app_with_consciousness.get("/api/goals").json()["goals"][0]
+
+        assert listed["id"] == goal.id
+        assert listed["description"].startswith("Plot novelty")
+        assert listed["actions"] == ["Plot the curves"]
+        assert listed["questions"][0] == "Does novelty decay faster?"
+        assert listed["artifact_paths"] == ["~/projects/drives/plot.py"]
+        assert listed["progress_recent"][0]["note"] == "wrote plot.py"
+        assert len(listed["valence_series"]) == 20
+        assert listed["origin"] == "llm_structured"
+
+    def test_listing_keeps_the_summary_counters(
+        self, app_with_consciousness: TestClient,
+    ) -> None:
+        self._rich_goal(app_with_consciousness)
+        listed = app_with_consciousness.get("/api/goals").json()["goals"][0]
+
+        # The counts `summary_dict` provides must survive alongside the content.
+        assert listed["open_questions"] == 4
+        assert listed["next_actions"] == 1
+        assert listed["artifacts"] == 1
+        assert "recent_valence" in listed
+
+    def test_previews_are_bounded(self, app_with_consciousness: TestClient) -> None:
+        self._rich_goal(app_with_consciousness)
+        listed = app_with_consciousness.get("/api/goals").json()["goals"][0]
+        assert len(listed["questions"]) == 3  # 4 open questions, 3 previewed
+
+
+class TestPanelEventStreams:
+    """Goal, background and identity events must reach the WebSocket.
+
+    The Goals panel and the Background Mind feed are live, not polled: if these
+    handlers stop being registered, both panels quietly go stale and nothing
+    fails loudly.
+    """
+
+    async def _broadcasts(self, event: str, payload: dict[str, Any]) -> list[dict]:
+        manager = ConnectionManager()
+        bus = EventBus(namespace="panel-test")
+        ws = AsyncMock()
+        await manager.connect(ws)
+        await manager.register_events_once(bus)
+        await bus.emit(event, payload)
+        return [call.args[0] for call in ws.send_json.call_args_list]
+
+    @pytest.mark.asyncio
+    async def test_goal_events_are_forwarded_with_their_subtype(self) -> None:
+        sent = await self._broadcasts(
+            "goal.status_changed",
+            {"goal_id": "g1", "title": "A goal", "status": "paused", "reason": "frustration"},
+        )
+        assert len(sent) == 1
+        assert sent[0]["type"] == "goal"
+        assert sent[0]["data"]["subtype"] == "status_changed"
+        assert sent[0]["data"]["goal_id"] == "g1"
+        assert sent[0]["data"]["status"] == "paused"
+
+    @pytest.mark.asyncio
+    async def test_background_events_are_forwarded(self) -> None:
+        sent = await self._broadcasts(
+            "background.dream",
+            {"cycle": 3, "origin": "llm_composed", "content": "a dream", "themes": ["x"]},
+        )
+        assert sent[0]["type"] == "background"
+        assert sent[0]["data"]["subtype"] == "dream"
+        assert sent[0]["data"]["origin"] == "llm_composed"
+
+    @pytest.mark.asyncio
+    async def test_identity_mutations_are_forwarded_with_their_evidence(self) -> None:
+        sent = await self._broadcasts(
+            "identity.trait_drifted",
+            {"field": "openness", "before": 0.8, "after": 0.82,
+             "episode_ids": ["ep1", "ep2"]},
+        )
+        assert sent[0]["type"] == "identity"
+        assert sent[0]["data"]["subtype"] == "trait_drifted"
+        assert sent[0]["data"]["episode_ids"] == ["ep1", "ep2"]
+
+    @pytest.mark.asyncio
+    async def test_safety_events_are_forwarded(self) -> None:
+        sent = await self._broadcasts(
+            "safety.rate_limited", {"suppressed_tool": "web_search"},
+        )
+        assert sent[0]["type"] == "safety"
+        assert sent[0]["data"]["subtype"] == "rate_limited"
+
+    @pytest.mark.asyncio
+    async def test_tick_still_streams(self) -> None:
+        """The new wildcards must not disturb the existing contract."""
+        sent = await self._broadcasts("tick", {"tick_number": 4})
+        assert sent[0]["type"] == "tick"
+
+
 class TestIdentityEndpoint:
     """Tests for the identity endpoint."""
 

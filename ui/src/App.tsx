@@ -8,6 +8,8 @@ import { ChatPanel } from './components/Chat/ChatPanel';
 import { MemoryPanel } from './components/Memory/MemoryPanel';
 import { ActivityPanel } from './components/Activity/ActivityPanel';
 import { IdentityPanel } from './components/Identity/IdentityPanel';
+import { GoalsPanel } from './components/Goals/GoalsPanel';
+import { BackgroundPanel } from './components/Background/BackgroundPanel';
 import { StatusDot } from './components/shared/StatusDot';
 
 function App() {
@@ -26,6 +28,19 @@ function App() {
             </h1>
           </div>
           <div className="flex items-center gap-4">
+            {state?.active_goal_title && (
+              <span
+                className="text-xs text-text-secondary truncate max-w-[24rem] hidden md:inline"
+                title="the goal shaping this tick"
+              >
+                🎯 {state.active_goal_title}
+              </span>
+            )}
+            {state?.halted_by_kill_file && (
+              <span className="text-xs px-2 py-0.5 rounded-full bg-accent-red/15 text-accent-red border border-accent-red/30">
+                halted — data/STOP
+              </span>
+            )}
             {state && (
               <span className="text-xs text-text-muted font-mono">
                 {state.identity?.name || 'Entity'}
@@ -48,14 +63,16 @@ function App() {
             <IdentityPanel />
           </div>
 
-          {/* Center column — Consciousness + Chat */}
+          {/* Center column — Consciousness + Goals + Chat */}
           <div className="lg:col-span-5 space-y-6">
             <ConsciousnessPanel />
+            <GoalsPanel />
             <ChatPanel sendMessage={sendMessage} />
           </div>
 
-          {/* Right column — Memory + Activity */}
+          {/* Right column — Background Mind + Memory + Activity */}
           <div className="lg:col-span-4 space-y-6">
+            <BackgroundPanel />
             <MemoryPanel />
             <ActivityPanel />
           </div>

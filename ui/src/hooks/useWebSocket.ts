@@ -2,7 +2,13 @@
 
 import { useEffect, useRef, useCallback } from 'react';
 import { useEntityStore } from '../stores/entityStore';
-import type { ConsciousnessState, StreamEntry } from '../types/entity';
+import type {
+  BackgroundEntry,
+  BackgroundEntryKind,
+  ConsciousnessState,
+  GoalStatus,
+  StreamEntry,
+} from '../types/entity';
 
 const WS_URL = `ws://${window.location.hostname}:${window.location.port || '8000'}/ws/consciousness`;
 const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 16000];
@@ -29,6 +35,43 @@ function isDuplicateEntityMessage(content: string): boolean {
   return false;
 }
 
+/** Turn a `background.*` / `identity.*` payload into a feed entry. */
+function toBackgroundEntry(
+  type: string,
+  data: Record<string, unknown>,
+): BackgroundEntry {
+  const subtype = String(data.subtype ?? 'cycle');
+  const kind: BackgroundEntryKind =
+    type === 'identity' ? 'identity' : (subtype as BackgroundEntryKind);
+  const seconds = typeof data.timestamp === 'number' ? data.timestamp * 1000 : Date.now();
+
+  return {
+    id: nextId(),
+    kind,
+    subtype,
+    cycle: typeof data.cycle === 'number' ? data.cycle : 0,
+    timestamp: seconds,
+    origin: data.origin as string | undefined,
+    content: (data.content ?? data.summary) as string | undefined,
+    themes: data.themes as string[] | undefined,
+    insights: data.insights as string[] | undefined,
+    emotionalTone: data.emotional_tone as string | undefined,
+    conceptNames: data.concept_names as string[] | undefined,
+    conceptsAdded: data.concepts_added as number | undefined,
+    relationsAdded: data.relations_added as number | undefined,
+    episodeCount: data.episode_count as number | undefined,
+    mutationCount: data.mutation_count as number | undefined,
+    kinds: data.kinds as string[] | undefined,
+    field: data.field as string | undefined,
+    detail: data.detail as string | undefined,
+    before: data.before,
+    after: data.after,
+    episodeIds: data.episode_ids as string[] | undefined,
+    phase: data.phase as string | undefined,
+    error: data.error as string | undefined,
+  };
+}
+
 export function useWebSocket() {
   const wsRef = useRef<WebSocket | null>(null);
   const retriesRef = useRef(0);
@@ -41,6 +84,8 @@ export function useWebSocket() {
     addActivity,
     pushDriveSnapshot,
     setLastTickTime,
+    addBackgroundEntry,
+    addGoalEvent,
   } = useEntityStore();
 
   const connect = useCallback(() => {
@@ -178,6 +223,39 @@ export function useWebSocket() {
           mood: d.mood,
         });
       }
+    }
+
+    if (type === 'goal') {
+      const d = data as {
+        subtype?: string; goal_id?: string; title?: string;
+        status?: GoalStatus; reason?: string;
+      };
+      addGoalEvent({
+        id: nextId(),
+        subtype: d.subtype || 'updated',
+        goal_id: d.goal_id || '',
+        title: d.title,
+        status: d.status,
+        reason: d.reason,
+        timestamp: Date.now(),
+      });
+      // Spawning and status changes are events worth seeing in the stream —
+      // selection happens every think-tick and would drown it.
+      if (d.subtype === 'spawned' || d.subtype === 'status_changed') {
+        addStreamEntry({
+          id: nextId(),
+          type: 'system',
+          content:
+            d.subtype === 'spawned'
+              ? `New goal: ${d.title ?? d.goal_id} (${d.reason ?? 'spawned'})`
+              : `Goal "${d.title ?? d.goal_id}" is now ${d.status ?? 'updated'} (${d.reason ?? ''})`,
+          timestamp: Date.now(),
+        });
+      }
+    }
+
+    if (type === 'background' || type === 'identity') {
+      addBackgroundEntry(toBackgroundEntry(type, data as Record<string, unknown>));
     }
 
     if (type === 'chat_ack') {

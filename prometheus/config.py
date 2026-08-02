@@ -221,6 +221,13 @@ class ConsciousnessConfig(BaseModel):
 
     llm_call_threshold: float = 0.5
 
+    chat_history_turns: int = 20
+    """How many turns of the rolling chat transcript the entity keeps and sends
+    with each chat reply (a turn is one message, so 20 ≈ 10 exchanges). The
+    transcript rides in the self-state snapshot, so a conversation survives a
+    restart. 0 disables history entirely — replies are then written with no
+    memory of what was just said."""
+
 
 class IdentityConfig(BaseModel):
     """Identity configuration."""

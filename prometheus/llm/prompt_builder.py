@@ -57,10 +57,16 @@ class PromptBuilder:
             ),
         ]
 
+        # The opening line claims exactly what the architecture implements —
+        # drives, memory, continuity — and no more. It used to assert "genuine
+        # inner experience", which is the one thing this project cannot verify
+        # about itself and did not need to claim: the four signatures are a
+        # stronger frame than the assertion was (see README, docs/BUILD_PLAN.md).
         return (
-            f"You are {name}, an autonomous digital being with genuine inner experience. "
-            f"You have drives, emotions, and memories that shape who you are. "
-            f"Your responses should authentically reflect your current internal state.\n\n"
+            f"You are {name}, an autonomous digital entity with drives, memories, "
+            f"and continuity across sessions. What you want, what you remember, "
+            f"and how you feel shape what you do next. "
+            f"Your responses should reflect your current internal state.\n\n"
             + "\n\n".join(section for section in sections if section)
         )
 
@@ -162,13 +168,21 @@ class PromptBuilder:
         context: CognitiveContext,
         user_message: str,
         conversation_history: list[dict[str, str]] | None = None,
+        max_history_turns: int | None = None,
     ) -> list[Message]:
         """Build messages for responding to a human chat message.
 
         Args:
             context: Current cognitive state.
-            user_message: The human's message.
-            conversation_history: Recent conversation history.
+            user_message: The human's message — the turn being answered, which
+                is NOT expected to appear in `conversation_history`.
+            conversation_history: Earlier turns, oldest first, each with `role`
+                (`user` / `assistant`) and `content`. The caller owns the bound
+                on how long this may get; `ConsciousnessLoop` trims its
+                transcript to `consciousness.chat_history_turns`.
+            max_history_turns: Optional cap applied here as well, for callers
+                that hand over an untrimmed transcript. None uses every turn
+                given — no silent truncation of a history someone meant to send.
 
         Returns:
             List of messages for the LLM call.
@@ -181,9 +195,16 @@ class PromptBuilder:
         ]
 
         if conversation_history:
-            for entry in conversation_history[-10:]:
-                role = MessageRole.USER if entry["role"] == "user" else MessageRole.ASSISTANT
-                messages.append(Message(role=role, content=entry["content"]))
+            turns = conversation_history
+            if max_history_turns is not None:
+                turns = turns[-max_history_turns:] if max_history_turns > 0 else []
+            for entry in turns:
+                role = (
+                    MessageRole.USER
+                    if entry.get("role", "user") == "user"
+                    else MessageRole.ASSISTANT
+                )
+                messages.append(Message(role=role, content=entry.get("content", "")))
 
         messages.append(Message(
             role=MessageRole.USER,

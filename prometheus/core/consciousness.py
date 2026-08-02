@@ -36,6 +36,7 @@ from prometheus.core.decision import DecisionEngine, Decision, ActionType
 from prometheus.core.safety import MEANINGFUL_TOOLS, ActionRateLimiter, KillFile
 from prometheus.core.self_state import (
     RISKY_TOOLS,
+    ConversationTurn,
     GoalRefsSnapshot,
     LoopSnapshot,
     SelfStateError,
@@ -223,9 +224,15 @@ class ConsciousnessLoop:
         self._current_thought: Thought | None = None
         self._last_decision: Decision | None = None
         self._last_action_result: str | None = None
+        self._last_tool_success: bool | None = None
 
         # Message queue (from external chat)
         self._message_queue: asyncio.Queue[dict[str, str]] = asyncio.Queue()
+        # Rolling conversation transcript — what was said to the entity and
+        # what it said back. Baseline: `generate_chat_response` accepted a
+        # `conversation_history` no caller ever passed, so every reply was
+        # written by an entity with no memory of the previous sentence.
+        self._conversation: list[ConversationTurn] = []
         # Tool result queue (from previous tick actions)
         self._pending_results: list[dict[str, Any]] = []
         # Consecutive message cooldown tracking
@@ -371,6 +378,48 @@ class ConsciousnessLoop:
         await self._message_queue.put({"role": role, "content": content})
         # Reset message cooldown when user interacts
         self._consecutive_messages = 0
+
+    # ── Conversation transcript ───────────────────────────────────────────
+
+    @property
+    def conversation(self) -> list[ConversationTurn]:
+        """The rolling chat transcript, oldest turn first."""
+        return list(self._conversation)
+
+    def _record_turn(self, role: str, content: str) -> None:
+        """Append one turn to the transcript and trim it to the configured bound.
+
+        Roles are normalized here rather than at the prompt: everything the
+        entity said is `assistant`, everything said TO it is `user`, whatever
+        label the caller used. The prompt builder maps "not user" to the
+        assistant side, so an unnormalized role like "operator" would otherwise
+        put a human's words in the entity's own mouth.
+        """
+        content = (content or "").strip()
+        if not content:
+            return
+        limit = self._consciousness_config.chat_history_turns
+        if limit <= 0:
+            self._conversation.clear()
+            return
+        normalized = "assistant" if role in ("assistant", "entity", "prometheus") else "user"
+        self._conversation.append(ConversationTurn(
+            role=normalized,
+            content=content,
+            timestamp=time.time(),
+            tick=self._tick_number,
+        ))
+        if len(self._conversation) > limit:
+            del self._conversation[:-limit]
+
+    def _history_for_prompt(self) -> list[dict[str, str]]:
+        """The transcript minus the turn currently being answered.
+
+        The newest user turn is passed to `generate_chat_response` as the
+        message itself, so including it here would send it twice.
+        """
+        turns = self._conversation[:-1] if self._conversation else []
+        return [{"role": t.role, "content": t.content} for t in turns]
 
     # ── Self-State Persistence ────────────────────────────────────────────
 
@@ -766,6 +815,7 @@ class ConsciousnessLoop:
             # this rail exists for is a runaway entity, which is exactly the
             # case where something is restarting the process.
             action_rate_window=self._rate_limiter.export(),
+            conversation=list(self._conversation),
         )
 
     def _apply_loop_snapshot(self, loop: LoopSnapshot) -> None:
@@ -779,6 +829,16 @@ class ConsciousnessLoop:
         self._tools_used_this_session = set(loop.tools_used_this_session)
         self._failed_commands = [tuple(cmd) for cmd in loop.failed_commands]
         self._recent_commands = [tuple(cmd) for cmd in loop.recent_commands]
+        # The conversation is restored under the CURRENT bound, so lowering
+        # `chat_history_turns` takes effect on the next boot instead of being
+        # pinned by an old snapshot.
+        limit = self._consciousness_config.chat_history_turns
+        self._conversation = list(loop.conversation)[-limit:] if limit > 0 else []
+        if self._conversation:
+            logger.info(
+                "[self_state] conversation restored turns=%d last=%r",
+                len(self._conversation), self._conversation[-1].content[:60],
+            )
         restored_actions = self._rate_limiter.load(loop.action_rate_window)
         if restored_actions:
             logger.info(
@@ -894,6 +954,9 @@ class ConsciousnessLoop:
 
         # 7. ACT
         action_result = None
+        # Cleared here as well as in `_act`, so a WAIT tick (which never calls
+        # `_act`) cannot log the previous tick's tool outcome as its own.
+        self._last_tool_success = None
         if decision and decision.action_type != ActionType.WAIT:
             action_result = await self._act(decision)
             self._last_action_result = action_result
@@ -991,12 +1054,15 @@ class ConsciousnessLoop:
         # Advance emotions
         self._emotions.tick(dt)
 
-        # Collect new messages
+        # Collect new messages. Everything the entity is told joins the
+        # transcript in arrival order, including messages a single tick will
+        # not answer directly — they are still part of the conversation.
         new_messages = []
         while not self._message_queue.empty():
             try:
                 msg = self._message_queue.get_nowait()
                 new_messages.append(msg)
+                self._record_turn(msg.get("role", "user"), msg.get("content", ""))
             except asyncio.QueueEmpty:
                 break
 
@@ -1195,12 +1261,17 @@ class ConsciousnessLoop:
         """Generate internal monologue."""
         context = self._build_cognitive_context(memories)
 
-        # If there are messages, generate a response-oriented thought
+        # If there are messages, generate a response-oriented thought. The
+        # entity answers the NEWEST message with the rest of the conversation
+        # behind it: when two messages land in one tick, the second one is the
+        # one that wants answering and the first is context, not a dropped turn.
         if perceptions.new_messages:
-            msg = perceptions.new_messages[0]
+            msg = perceptions.new_messages[-1]
             thought = await self._thought_generator.generate_chat_response(
                 context,
                 msg["content"],
+                conversation_history=self._history_for_prompt(),
+                max_history_turns=self._consciousness_config.chat_history_turns,
             )
             return thought
 
@@ -1345,6 +1416,11 @@ class ConsciousnessLoop:
 
     async def _act(self, decision: Decision) -> str:
         """Execute the decided action."""
+        # Whether the tool this tick ran succeeded, for the tick event. None
+        # for actions that ran no tool, so a message or a rest never counts
+        # toward tool success rates.
+        self._last_tool_success = None
+
         if decision.action_type == ActionType.TOOL_USE and decision.tool_name:
             # Snapshot before anything that can hang, crash the process, or
             # change the world — a kill during the action then costs the
@@ -1362,6 +1438,7 @@ class ConsciousnessLoop:
             result = await self._tools.execute(
                 decision.tool_name, **decision.tool_args,
             )
+            self._last_tool_success = result.success
 
             # Result-aware drive satisfaction
             self._satisfy_tool_drives(decision.tool_name, result)
@@ -1406,6 +1483,10 @@ class ConsciousnessLoop:
             await self._event_bus.emit("consciousness.message", {
                 "content": decision.message,
             })
+
+            # Both halves of the conversation live in one transcript: answers
+            # to the user and messages the social drive started unprompted.
+            self._record_turn("assistant", decision.message)
 
             # Track consecutive messages for cooldown
             self._consecutive_messages += 1
@@ -1609,6 +1690,8 @@ class ConsciousnessLoop:
             forced=(decision.parse_path == "circuit_breaker_forced") if decision else None,
             drives=self._drives.get_state(),
             goal_id=decision.goal_id if decision else self._goals.active_goal_id,
+            tool_name=decision.tool_name if decision else None,
+            tool_success=self._last_tool_success,
         )
 
     def _log_tick_summary(
