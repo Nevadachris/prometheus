@@ -33,6 +33,7 @@ from prometheus.core.goals import Goal, GoalSystem
 from prometheus.core.identity import Identity
 from prometheus.core.thought import ThoughtGenerator, Thought
 from prometheus.core.decision import DecisionEngine, Decision, ActionType
+from prometheus.core.safety import MEANINGFUL_TOOLS, ActionRateLimiter, KillFile
 from prometheus.core.self_state import (
     RISKY_TOOLS,
     GoalRefsSnapshot,
@@ -89,6 +90,9 @@ class ConsciousnessState(BaseModel):
     working_memory: list[str] = Field(default_factory=list)
     active_goal_id: str | None = None
     active_goal_title: str | None = None
+    halted_by_kill_file: bool = False
+    """The loop stopped because `data/STOP` exists. Without this, a halted
+    entity looks exactly like a crashed one from the state endpoint."""
 
 
 class ConsciousnessLoop:
@@ -249,6 +253,20 @@ class ConsciousnessLoop:
         self._restore_attempted: bool = False
         self._restored_from_snapshot: bool = False
         self._last_snapshot_tick: int = 0
+
+        # Safety rails — the in-repo half of containment (docs/OPERATIONS.md).
+        # The limiter bounds what the entity can DO per rolling window; the
+        # kill file is the manual brake the host watchdog pulls.
+        self._rate_limiter = ActionRateLimiter(
+            max_actions=config.safety.max_actions_per_hour,
+            window_seconds=config.safety.window_seconds,
+            enabled=config.safety.rate_limit_enabled,
+        )
+        self._kill_file = KillFile(
+            path=config.safety.kill_file_path,
+            enabled=config.safety.kill_file_enabled,
+        )
+        self._halted_by_kill_file: bool = False
         # Goal references travel in the snapshot from Phase 1 so that Phase 2's
         # goal layer inherits continuity instead of having to add it.
         self._goal_refs: GoalRefsSnapshot = GoalRefsSnapshot()
@@ -262,9 +280,17 @@ class ConsciousnessLoop:
         first tick's `dt` measures time since boot rather than time since the
         snapshot — drives resume where they were instead of jumping by however
         long the entity was down.
+
+        The kill file is checked before even that: a watchdog that stopped the
+        entity must not be undone by a supervisor restarting the process.
         """
         if self._is_running:
             return
+        if await self._check_kill_file("boot"):
+            return
+        # Past this point the brake is demonstrably off, so a halt recorded by
+        # an earlier session (or an earlier life of this object) is over.
+        self._halted_by_kill_file = False
         await self.restore_self_state()
         self._is_running = True
         self._last_tick_time = time.time()
@@ -549,6 +575,161 @@ class ConsciousnessLoop:
         })
         return True
 
+    # ── Safety Rails ──────────────────────────────────────────────────────
+
+    @property
+    def halted_by_kill_file(self) -> bool:
+        """Whether this session stopped because the kill file was present."""
+        return self._halted_by_kill_file
+
+    @property
+    def rate_limiter(self) -> ActionRateLimiter:
+        """The action rate limiter — the cap on doing, not on thinking."""
+        return self._rate_limiter
+
+    def safety_summary(self) -> dict[str, Any]:
+        """Current state of both rails, for `GET /api/safety`.
+
+        A halted entity is otherwise indistinguishable from a crashed one:
+        the API stays up, the loop is simply not ticking. This says which.
+        """
+        return {
+            "halted_by_kill_file": self._halted_by_kill_file,
+            "is_running": self._is_running,
+            "tick_number": self._tick_number,
+            "rate_limit": self._rate_limiter.snapshot(),
+            "kill_file": self._kill_file.summary(),
+        }
+
+    async def _check_kill_file(self, phase: str) -> bool:
+        """Halt cleanly if the kill file exists. Never raises.
+
+        `touch data/STOP` is the manual brake, and the host watchdog pulls the
+        same lever (docs/OPERATIONS.md). On a tick the entity snapshots its
+        self-state first, so a halt costs nothing; at boot it does not, because
+        nothing has been lived or even restored yet and a snapshot there would
+        write a default self over a good one — the same hole `stop()` guards.
+
+        Args:
+            phase: "boot" (checked in `start()`) or "tick".
+
+        Returns:
+            True if the brake is on and the loop has been halted.
+        """
+        try:
+            stamp = self._kill_file.read()
+        except Exception:  # noqa: BLE001 — a rail must not take the loop down
+            logger.exception("[safety] kill_file check failed; continuing")
+            return False
+        if stamp is None:
+            return False
+
+        already_halted = self._halted_by_kill_file
+        self._halted_by_kill_file = True
+        self._is_running = False
+        if already_halted:
+            return True
+
+        logger.error(
+            "[safety] kill_file DETECTED phase=%s path=%s tick=%d age=%.0fs "
+            "note=%r — snapshotting and halting cleanly",
+            phase, stamp["path"], self._tick_number, stamp["age_seconds"],
+            stamp["note"],
+        )
+
+        snapshot_written = False
+        if phase != "boot":
+            snapshot_written = await self.snapshot_self_state(reason="kill_file")
+
+        await self._event_logger.log_safety_event(
+            "kill_file",
+            reason=phase,
+            data={
+                "path": stamp["path"],
+                "note": stamp["note"],
+                "readable": stamp["readable"],
+                "age_seconds": stamp["age_seconds"],
+                "tick_number": self._tick_number,
+                "snapshot_written": snapshot_written,
+                "rate_limit": self._rate_limiter.snapshot(),
+            },
+        )
+        await self._event_bus.emit("safety.kill_file", {
+            "phase": phase,
+            "path": stamp["path"],
+            "note": stamp["note"],
+            "tick_number": self._tick_number,
+            "snapshot_written": snapshot_written,
+        })
+
+        # The background mind is a separate task and would otherwise keep
+        # dreaming beside a halted foreground.
+        await self._stop_background_mind()
+        return True
+
+    async def _enforce_action_rate_limit(self, decision: Decision) -> Decision:
+        """Substitute a forced REST once the action budget is spent.
+
+        Only meaningful tool actions are charged (`MEANINGFUL_TOOLS`) — the
+        entity may think, remember, journal and answer messages as fast as its
+        drives ask for; what the rail bounds is how often it touches the world.
+        The substituted decision carries `parse_path="rate_limited_rest"`, so
+        a braked run is countable from the JSONL log exactly like a
+        circuit-breaker-forced one.
+        """
+        if (decision.action_type != ActionType.TOOL_USE
+                or decision.tool_name not in MEANINGFUL_TOOLS):
+            return decision
+
+        limiter = self._rate_limiter
+        if not limiter.would_breach():
+            return decision
+
+        breaches = limiter.note_breach()
+        wait_seconds = limiter.seconds_until_slot()
+        logger.warning(
+            "[safety] rate_limit BREACH actions=%d/%d window=%.0fs "
+            "suppressed=%s (parse=%s) next_slot_in=%.0fs breaches=%d — forcing REST",
+            limiter.count(), limiter.max_actions, limiter.window_seconds,
+            decision.tool_name, decision.parse_path or "?", wait_seconds, breaches,
+        )
+        await self._event_logger.log_safety_event(
+            "rate_limited",
+            reason="max_actions_per_window",
+            data={
+                "tick_number": self._tick_number,
+                "goal_id": self._goals.active_goal_id,
+                "suppressed_tool": decision.tool_name,
+                "suppressed_args": decision.tool_args,
+                "suppressed_parse_path": decision.parse_path,
+                "seconds_until_slot": wait_seconds,
+                "breaches": breaches,
+                "rate_limit": limiter.snapshot(),
+            },
+        )
+        await self._event_bus.emit("safety.rate_limited", {
+            "tick_number": self._tick_number,
+            "suppressed_tool": decision.tool_name,
+            "actions_in_window": limiter.count(),
+            "max_actions": limiter.max_actions,
+            "seconds_until_slot": wait_seconds,
+        })
+
+        return Decision(
+            action_type=ActionType.REST,
+            reasoning=(
+                f"Action rate limit reached — {limiter.count()}/"
+                f"{limiter.max_actions} meaningful actions in the last "
+                f"{limiter.window_seconds:.0f}s. Resting instead of "
+                f"{decision.tool_name}; the next slot frees in "
+                f"{wait_seconds:.0f}s."
+            ),
+            drives_addressed=["rest"],
+            confidence=1.0,
+            parse_path="rate_limited_rest",
+            goal_id=decision.goal_id,
+        )
+
     async def _log_fresh_start(
         self, reason: str, data: dict[str, Any] | None = None,
     ) -> None:
@@ -581,6 +762,10 @@ class ConsciousnessLoop:
             tools_used_this_session=sorted(self._tools_used_this_session),
             failed_commands=list(self._failed_commands),
             recent_commands=list(self._recent_commands),
+            # A safety budget that resets on restart is not a budget: the case
+            # this rail exists for is a runaway entity, which is exactly the
+            # case where something is restarting the process.
+            action_rate_window=self._rate_limiter.export(),
         )
 
     def _apply_loop_snapshot(self, loop: LoopSnapshot) -> None:
@@ -594,6 +779,14 @@ class ConsciousnessLoop:
         self._tools_used_this_session = set(loop.tools_used_this_session)
         self._failed_commands = [tuple(cmd) for cmd in loop.failed_commands]
         self._recent_commands = [tuple(cmd) for cmd in loop.recent_commands]
+        restored_actions = self._rate_limiter.load(loop.action_rate_window)
+        if restored_actions:
+            logger.info(
+                "[safety] rate_limit restored actions=%d/%d still inside the "
+                "%.0fs window",
+                restored_actions, self._rate_limiter.max_actions,
+                self._rate_limiter.window_seconds,
+            )
 
         if loop.current_thought is not None:
             snap = loop.current_thought
@@ -617,8 +810,21 @@ class ConsciousnessLoop:
             except Exception:
                 logger.exception("Error in consciousness loop tick")
 
+            # A tick that found the kill file cleared `_is_running` from the
+            # inside; leave immediately rather than sleeping out one more
+            # cadence first.
+            if not self._is_running:
+                break
+
             tick_rate = self._calculate_tick_rate()
             await asyncio.sleep(tick_rate)
+
+        if self._halted_by_kill_file:
+            logger.error(
+                "[safety] loop halted by kill file at tick %d — remove %s and "
+                "restart to resume",
+                self._tick_number, self._kill_file.path,
+            )
 
     async def tick(self) -> ConsciousnessState:
         """Execute one full consciousness cycle.
@@ -626,6 +832,11 @@ class ConsciousnessLoop:
         Returns:
             The full cognitive state after the tick.
         """
+        # The brake is checked before the tick counter moves: `touch data/STOP`
+        # halts the entity here, after a snapshot, with nothing half-done.
+        if await self._check_kill_file("tick"):
+            return self.get_state()
+
         self._tick_number += 1
         now = time.time()
         dt = now - self._last_tick_time
@@ -671,6 +882,11 @@ class ConsciousnessLoop:
         decision = None
         if thought:
             decision = await self._decide(thought)
+            # Every path out of _decide — structured, heuristic, intent
+            # follow-up, cooldown redirect, circuit-breaker forced — passes
+            # the action rate limiter here, so no path can route around the
+            # brake by construction.
+            decision = await self._enforce_action_rate_limit(decision)
             # Every decision carries the goal it served (None only when no
             # goal is selectable) — this is the log's goal provenance.
             decision.goal_id = self._goals.active_goal_id
@@ -682,10 +898,11 @@ class ConsciousnessLoop:
             action_result = await self._act(decision)
             self._last_action_result = action_result
 
-        # Circuit breaker bookkeeping
-        meaningful_tools = {"shell", "web_search", "web_fetch", "write_file", "execute_code", "read_file"}
+        # Circuit breaker bookkeeping. MEANINGFUL_TOOLS is the same set the
+        # rate limiter charges against — one definition of "real action",
+        # shared, rather than two that can drift apart.
         if (decision and decision.action_type == ActionType.TOOL_USE
-                and decision.tool_name in meaningful_tools):
+                and decision.tool_name in MEANINGFUL_TOOLS):
             self._ticks_since_action = 0
             self._consecutive_thoughts = 0
         elif decision and decision.action_type == ActionType.TOOL_USE:
@@ -1135,6 +1352,12 @@ class ConsciousnessLoop:
             if (self._persistence_config.snapshot_before_risky_ops
                     and decision.tool_name in RISKY_TOOLS):
                 await self.snapshot_self_state(reason="risky_op")
+
+            # Charge the action to the rolling window before it runs, not
+            # after: an action that hangs or crashes the process still spent
+            # the entity's budget on the world.
+            if decision.tool_name in MEANINGFUL_TOOLS:
+                self._rate_limiter.record(decision.tool_name)
 
             result = await self._tools.execute(
                 decision.tool_name, **decision.tool_args,
@@ -1628,6 +1851,7 @@ class ConsciousnessLoop:
         return ConsciousnessState(
             active_goal_id=active_goal.id if active_goal else None,
             active_goal_title=active_goal.title if active_goal else None,
+            halted_by_kill_file=self._halted_by_kill_file,
             tick_number=self._tick_number,
             timestamp=time.time(),
             is_running=self._is_running,

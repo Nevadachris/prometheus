@@ -12,6 +12,7 @@ Endpoints:
 - POST /api/goals/{id}/approve — Approve a pending goal (review mode)
 - POST /api/goals/{id}/reject  — Reject a pending goal (review mode)
 - GET  /api/background    — Background-mind state (cadence, totals, dreams)
+- GET  /api/safety        — Safety rails: action rate limiter and kill file
 - POST /api/config        — Update configuration at runtime
 - GET  /api/health        — Health check
 """
@@ -281,6 +282,23 @@ async def get_background(request: Request) -> dict[str, Any]:
     semantic = prometheus.consciousness._semantic
     summary["knowledge_graph"] = semantic.get_summary()
     return summary
+
+
+@router.get("/safety")
+async def get_safety(request: Request) -> dict[str, Any]:
+    """Get the state of the safety rails.
+
+    Reports the action rate limiter's rolling window (how much of the budget is
+    spent, when the next slot frees) and the kill file (armed, present, and the
+    note whoever pulled the brake left). A halted entity keeps serving this
+    endpoint, which is how an operator tells "stopped on purpose" from
+    "crashed": `halted_by_kill_file` says which.
+    """
+    prometheus = _get_prometheus(request)
+    if prometheus.consciousness is None:
+        return {"error": "Consciousness loop not initialized"}
+
+    return prometheus.consciousness.safety_summary()
 
 
 @router.post("/config")

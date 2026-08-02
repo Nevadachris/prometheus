@@ -415,6 +415,41 @@ class PersistenceConfig(BaseModel):
     snapshot is preserved on disk under a `.superseded-<timestamp>` name."""
 
 
+class SafetyConfig(BaseModel):
+    """Safety rails — the in-repo half of containment.
+
+    The other half is host-level and lives outside this repo: Tailscale ACLs
+    restricting the LXC to the two vLLM ports, the SSH forced-command wrapper,
+    nightly Proxmox snapshots, off-box log shipping and a cron watchdog. See
+    `docs/OPERATIONS.md` for what the operator must configure there — these
+    knobs are only what the process itself can enforce.
+    """
+
+    rate_limit_enabled: bool = True
+    """Whether the action rate limiter is enforced. False still counts actions
+    (so the logs and `/api/safety` stay truthful) but never refuses one."""
+
+    max_actions_per_hour: int = 60
+    """Ceiling on meaningful tool actions (see `MEANINGFUL_TOOLS`) inside one
+    rolling window. Reaching it substitutes a forced REST for the action, with
+    a `safety.rate_limited` event. 0 means the entity may think but never act."""
+
+    window_seconds: float = 3600.0
+    """The rolling window `max_actions_per_hour` is measured over. It is one
+    hour by default, which is where that field's name comes from — shortening
+    this rescales the cap accordingly (30 actions per 1800s is the same rate)."""
+
+    kill_file_enabled: bool = True
+    """Whether the kill file is honoured. Disabling it removes the manual brake
+    the host watchdog uses; do not disable it on the LXC."""
+
+    kill_file_path: str = "data/STOP"
+    """The manual brake: `touch data/STOP` and the entity snapshots its
+    self-state and halts cleanly at the top of the next tick. Anything written
+    into the file is recorded in the `safety.kill_file` event, so a watchdog can
+    say why it stopped the entity. Delete the file and restart to resume."""
+
+
 class ServerConfig(BaseModel):
     """API server configuration."""
 
@@ -466,6 +501,7 @@ class PrometheusConfig(BaseModel):
     goals: GoalsConfig = Field(default_factory=GoalsConfig)
     background: BackgroundConfig = Field(default_factory=BackgroundConfig)
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
+    safety: SafetyConfig = Field(default_factory=SafetyConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)

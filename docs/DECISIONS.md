@@ -647,3 +647,154 @@ merge produced. The vLLM boot test that asserted "exactly one provider was
 opened" was documenting Phase 3's temporary state, not an invariant; it now
 asserts one provider per configured endpoint, with a companion test covering the
 shared-provider path.
+
+---
+
+## Phase 5 — Safety rails (the in-repo half of containment)
+
+### The rate limit is enforced at one choke point, after every decision path
+
+`_decide` has six exits — structured, freeform fallback, heuristic,
+intent-followup, cooldown redirect and circuit-breaker forced — and a rail
+applied inside any of them is a rail some future exit forgets. So the limiter
+runs in `tick()` on whatever `_decide` returned, before the decision is
+recorded or acted on. The consequence worth stating: **the circuit breaker is
+rate limited too.** That looks wrong for a second (the breaker exists to stop
+contemplation loops, and the brake pushes the entity back into one) and is
+right on reflection: a forced action is still an action, the breaker is a
+*productivity* mechanism and the limiter is a *containment* mechanism, and a
+containment rail that any one code path can talk its way past is not a rail.
+The visible behaviour of a braked entity is a run of `rate_limited_rest`
+decisions with `ticks_since_action` climbing — loud, greppable, and bounded in
+actions/hour, which is the quantity that costs anything. A test asserts the
+breaker cannot route around it, because that is the property a future session
+is most likely to break by "fixing" the interaction.
+
+### The limiter charges only `MEANINGFUL_TOOLS`, and reuses the breaker's set
+
+Phase 1's decision asked Phase 5 to reuse `RISKY_TOOLS` or `meaningful_tools`
+rather than invent a third overlapping definition. I hoisted the loop's inline
+`meaningful_tools` literal into `core/safety.py` as `MEANINGFUL_TOOLS` and both
+the circuit breaker and the limiter now read it — one definition of "real
+action", so they cannot drift. `RISKY_TOOLS` was the wrong set here: it is
+about what to snapshot before (things that can hang or crash mid-action) and it
+includes `api_call` while excluding `web_search`/`web_fetch`, which inverts the
+rate limiter's concern. Journalling and messaging stay unlimited on purpose:
+the rail bounds what the entity does *to the world*, never how much it thinks,
+remembers or talks. Because the substitution produces a REST rather than a
+TOOL_USE, goal-valence coupling (which keys on tool outcomes) never sees it —
+the operator's brake must not read as the goal's failure and pause a healthy
+goal. Covered by a test.
+
+### The rolling window is persisted in the self-state snapshot
+
+A budget that resets on restart is not a budget, and the scenario the limiter
+exists for — a runaway entity — is exactly the scenario in which something is
+restarting the process. `LoopSnapshot` gained `action_rate_window`:
+`(timestamp, tool)` for each action still inside the window. Timestamps are
+absolute, so entries that expired while the entity was down are dropped on
+restore and a long outage legitimately returns a full budget. The field is
+optional with an empty default, so Phase-1..4 snapshots restore unchanged
+(tested). This is the same reasoning that put the failed-command memory in the
+snapshot in Phase 1: state the entity accumulated by acting belongs to the
+entity, not to the process.
+
+### The kill file halts cognition and leaves the API up
+
+"Halt cleanly" could mean stopping the process. It doesn't here: the loop and
+the background mind stop, and the FastAPI server keeps serving. Two reasons.
+An operator who has just stopped the entity almost always wants to *look at
+it* — `GET /api/state`, `/api/goals`, `/api/safety` — and a dead process
+answers nothing; and killing the process is already solved (`systemctl stop`),
+so a second mechanism that does the same thing worse adds nothing. The risk
+this creates is a halted entity that looks identical to a crashed one, so the
+halt is stated in three places: `halted_by_kill_file` on the state model, the
+`/api/safety` endpoint, and one `safety.kill_file` event with whatever note the
+watchdog wrote into the file.
+
+### The kill file is checked at boot as well as at tick start
+
+The phase says "if `data/STOP` exists at tick start". Taken literally, a
+watchdog that stops the entity is undone by the next `Restart=on-failure`: the
+process comes back, restores its self, and starts ticking with the brake still
+on. So `start()` checks first, before the restore, and refuses to start the
+clock. The boot check deliberately does **not** snapshot, unlike the tick
+check: nothing has been lived or even restored at that point, and writing there
+would put a freshly-config-built self over a good one — the same hole
+`stop()`'s "did this session live" guard closes in Phase 1. Removing the file
+and restarting resumes normally; so does calling `start()` again in-process,
+which clears the stale halt flag.
+
+### An unreadable kill file still halts (fail closed)
+
+`KillFile.read()` returns a stamp even when the file exists but cannot be read,
+with `readable: false` and the OS error in the note. The alternative — treat an
+unreadable brake as no brake — fails open in precisely the situation where
+something is already wrong with the filesystem the entity is writing to. The
+one case that returns "no brake" is `FileNotFoundError` between `exists()` and
+`read()`, which is a real removal racing the check, not an error.
+
+### The outbound audit fires before the request, and covers `web_search` too
+
+The phase names `web_fetch` and `api_caller`. I added `web_search` as well,
+because the doc this phase also writes tells the operator that `net_request` is
+the egress record, and a search tool that reaches three providers (Brave, the
+`duckduckgo_search` library, the DDG instant-answer API) would have left that
+claim false. Each provider attempt emits its own event with a `provider` field,
+so a search that falls through all three leaves three entries — including the
+library path, where the request is made inside a dependency and the event is
+honestly an intent-to-request against a known host rather than a URL this repo
+builds. Auditing happens *before* the request (a fetch that hangs, crashes the
+process or is dropped by the host firewall is exactly the one worth having in
+the log) and after `api_call`'s domain allowlist (a refused call never opens a
+connection, so recording it as a request would be a lie; the refusal is already
+in the tool result). Headers and bodies are never logged — they carry
+credentials, and the destination is what the audit is for. The sink is passed
+in rather than imported, and `test_safety.py` asserts `PrometheusApp._startup`
+wires it into all three tools, because a network tool registered without it
+would silently make unaudited requests.
+
+### `GET /api/safety` exists for the same reason `/api/background` does
+
+The rails are the one subsystem whose *normal* state is invisible: nothing
+happens, no action is refused, no file appears. When they do fire, the entity
+either stops acting or stops entirely — and from the outside that is
+indistinguishable from a wedged loop or a crash. The endpoint reports the
+window (spent, remaining, when the next slot frees), the kill file (armed,
+present, the note) and `halted_by_kill_file`, which is the field that tells an
+operator "stopped on purpose". It is also what Phase 6's UI should read for a
+safety panel, and what a watchdog can poll if it prefers HTTP to grepping the
+log.
+
+### `max_actions_per_hour` keeps its name even though the window is configurable
+
+The knob pair is `max_actions_per_hour` + `window_seconds`, which is mildly
+inconsistent if someone sets the window to 1800s. I kept the spec's vocabulary
+because "the forced-action rate" and "actions per hour" are the phrases this
+project's logs, docs and future analysis CLI use, and a config field named
+after the plan is greppable from the plan. The docstring and
+`config.example.yaml` state the coupling explicitly: the cap is measured over
+`window_seconds`, which is an hour by default, and halving the window halves
+the permitted rate.
+
+### The rails must not be able to end a run
+
+Both follow Phase 1's precedent for persistence: `_check_kill_file` catches
+everything and continues on error, the limiter is pure arithmetic over a
+deque, the audit swallows sink failures, and every event write goes through
+`EventLogger`, which already swallows its own. A safety rail that can crash the
+loop converts a bounded problem into an unbounded one. The one deliberate
+exception to "never block" is the kill file, which is *supposed* to stop the
+entity — and even that path snapshots first, so a halt costs nothing but the
+tick it interrupted.
+
+### Review mode was verified, not changed
+
+Phase 2 built review mode fully; this phase's job was to verify it end to end,
+so `test_safety.py::TestReviewModeEndToEnd` drives it through the HTTP surface
+only: spawn under `review_mode: true` → the goal is `pending` and
+`select_goal` returns None → `POST /approve` → it is selected and shapes the
+tick → the `goal.status_changed` event carries before/after. The rejection path
+and the "pending goals hold a slot against `max_active_goals`" property (Phase
+2's anti-amplifier decision) are covered the same way. No production code
+changed, which is the outcome that verification was supposed to produce.

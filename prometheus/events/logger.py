@@ -256,6 +256,84 @@ class EventLogger:
             entity_id=entity_id,
         )
 
+    async def log_safety_event(
+        self,
+        subtype: str,
+        reason: str,
+        data: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log a safety-rail event.
+
+        The rails are the in-repo half of containment (see
+        `docs/OPERATIONS.md`), and a rail that fires without leaving a record
+        is indistinguishable from one that never fired. Both rails are loud:
+        a refused action and a halt each get their own event carrying what was
+        suppressed and the state of the window at the time.
+
+        Args:
+            subtype: "rate_limited" (an action was refused and replaced with a
+                forced REST) or "kill_file" (the brake was pulled).
+            reason: Provenance — "max_actions_per_window" for the limiter,
+                "boot" / "tick" for the phase in which the kill file was seen.
+            data: Event-specific payload (suppressed tool and args, window
+                counters, kill-file note and age).
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"safety.{subtype}",
+            data={"reason": reason, **(data or {})},
+            trigger=reason,
+            entity_id=entity_id,
+        )
+
+    async def log_net_request(
+        self,
+        tool: str,
+        url: str,
+        method: str = "GET",
+        data: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log one outbound request, BEFORE it is made.
+
+        Egress is the containment boundary that matters most: the entity's
+        reach beyond the LXC is exactly what its tools fetch. Logging the full
+        URL before the request means a request that hangs, crashes the process
+        or is cut off by the host firewall is still in the record — an audit
+        written afterwards would miss precisely the events worth auditing.
+
+        Credentials never travel in these payloads: request headers (which may
+        carry API keys) and bodies are deliberately not logged, only the tool,
+        the method and the URL it is about to call.
+
+        Args:
+            tool: The tool making the request.
+            url: The full URL, unredacted — this is the audit's whole point.
+            method: HTTP method.
+            data: Extra context (search provider, purpose).
+            entity_id: The entity ID.
+        """
+        from urllib.parse import urlparse
+
+        try:
+            host = urlparse(url).hostname or ""
+        except ValueError:
+            host = ""
+
+        await self.log(
+            event_type="net_request",
+            data={
+                "tool": tool,
+                "method": method,
+                "url": url,
+                "host": host,
+                **(data or {}),
+            },
+            trigger=tool,
+            entity_id=entity_id,
+        )
+
     async def log_identity_event(
         self,
         subtype: str,

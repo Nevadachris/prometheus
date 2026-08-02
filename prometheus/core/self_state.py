@@ -136,6 +136,14 @@ class LoopSnapshot(BaseModel):
     tools_used_this_session: list[str] = Field(default_factory=list)
     failed_commands: list[tuple[str, str, int]] = Field(default_factory=list)
     recent_commands: list[tuple[str, str, int]] = Field(default_factory=list)
+    action_rate_window: list[tuple[float, str]] = Field(default_factory=list)
+    """`(timestamp, tool)` for every meaningful action still inside the rate
+    limiter's rolling window. Persisted because a safety budget that resets on
+    restart is not a budget — the scenario the limiter exists for is a runaway
+    entity, which is the scenario where something is restarting the process.
+    Timestamps are absolute, so entries that aged out while the entity was down
+    are simply dropped on restore. Absent in Phase-1..4 snapshots, which
+    restore as an empty (full-budget) window."""
 
 
 class GoalRefsSnapshot(BaseModel):
