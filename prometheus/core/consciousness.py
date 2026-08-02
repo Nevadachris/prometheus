@@ -156,9 +156,12 @@ class ConsciousnessLoop:
         self._llm = llm
         self._prompt_builder = PromptBuilder()
         self._thought_generator = ThoughtGenerator(llm, self._prompt_builder)
+        # The loop runs on the foreground mind, so its decision temperature
+        # comes from the resolved primary endpoint — reading the raw `llm` block
+        # would ignore a per-endpoint override.
         self._decision_engine = DecisionEngine(
             llm, self._prompt_builder,
-            decision_temperature=config.llm.decision_temperature,
+            decision_temperature=config.llm.resolve_primary().decision_temperature,
         )
 
         # Tool system

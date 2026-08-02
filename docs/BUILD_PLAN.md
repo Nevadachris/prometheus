@@ -255,7 +255,7 @@ Loop integration:
 - `tests/test_goals.py` (68 tests incl. restart-persistence integration test) plus
   API/prompt/memory additions; suite is 522 green.
 
-### Phase 3 — vLLM provider (remote, two endpoints) [STATUS: NOT STARTED]
+### Phase 3 — vLLM provider (remote, two endpoints) [STATUS: COMPLETE]
 
 > **Containment reminder, restated here because this is the phase where it is
 > most at risk:** the two configured endpoints are the entity's ONLY remote
@@ -282,7 +282,23 @@ server will require one).
 - The loop boots end-to-end with primary=vllm against a mocked endpoint.
 - Hard Constraints re-read; no violations.
 
-**State delta:** _(appended by the completing session — ≤5 lines)_
+**State delta:**
+- `prometheus/llm/vllm.py`: `VLLMProvider` (OpenAI-compatible, bearer API key, Ollama's
+  exact retry policy, `guided_json` → `json_object`+schema-in-prompt fallback that latches
+  off only on 4xx, `health_check()`/`prewarm()` on the configured URL only, provenance via
+  `last_structured_path` + `[vllm:<role>]` INFO lines); registered as provider `vllm`.
+- `LLMConfig` gained `primary`/`background` overlay blocks (shared defaults + per-endpoint
+  overrides, background→primary fallback), `extra_params`, `role`, `resolve_primary()` /
+  `resolve_background()`; nested endpoint blocks rejected at load; example config now
+  documents the two-GPU deployment.
+- `PrometheusApp` resolves both endpoints, opens/health-checks/prewarms only the primary
+  (events `llm.health`, `llm.prewarm`) and now closes it on shutdown; `ConsciousnessLoop`
+  and the CLI banner read the resolved primary. Phase 4 owns the background provider.
+- `tests/test_vllm.py` (55 tests: mock-server units, both structured tiers, containment
+  assertions, loop tick + start/stop, full `_startup` on vllm) plus config-resolution and
+  factory tests; suite is 590 green.
+- Noted, not fixed: `consciousness.base_tick_rate` has no reader — documented as such in
+  config rather than silently rewiring the cadence (see DECISIONS.md).
 
 ### Phase 4 — The background mind [STATUS: NOT STARTED]
 

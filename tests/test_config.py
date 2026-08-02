@@ -217,6 +217,19 @@ class TestLoadConfig:
         assert config.persistence.enabled is True
         assert config.persistence.snapshot_interval_ticks == 12
 
+    def test_example_config_documents_two_distinct_endpoints(self) -> None:
+        """The documented deployment is two independent single-GPU vLLM servers."""
+        example = Path(__file__).resolve().parents[1] / "config.example.yaml"
+        config = load_config(example)
+        primary = config.llm.resolve_primary()
+        background = config.llm.resolve_background()
+
+        assert primary.provider == "vllm"
+        assert config.llm.has_distinct_background()
+        assert primary.base_url != background.base_url
+        # Shared defaults reach both endpoints.
+        assert primary.timeout == background.timeout == 300.0
+
     def test_load_missing_config(self) -> None:
         with pytest.raises(FileNotFoundError):
             load_config("/nonexistent/config.yaml")
@@ -245,3 +258,139 @@ class TestLoadConfig:
         assert config.drives.curiosity.initial_value == 0.5
         assert config.drives.curiosity.decay_rate == 0.05
         assert config.drives.curiosity.threshold == 0.8
+
+
+class TestEndpointResolution:
+    """Tests for `llm.primary` / `llm.background` endpoint resolution.
+
+    The foreground and background minds run on separate vLLM servers. Fields at
+    the top of the `llm` block are shared defaults; each endpoint block
+    overrides only what it names; `background` falls back to `primary` entirely
+    when unset.
+    """
+
+    def test_flat_config_resolves_to_itself(self) -> None:
+        config = LLMConfig(provider="ollama", model="qwen3", base_url="http://localhost:11434")
+
+        primary = config.resolve_primary()
+        assert primary.provider == "ollama"
+        assert primary.model == "qwen3"
+        assert primary.base_url == "http://localhost:11434"
+        assert primary.role == "primary"
+
+    def test_background_falls_back_to_primary_when_unset(self) -> None:
+        config = LLMConfig(
+            provider="vllm",
+            primary={"base_url": "http://gpu0:8000/v1", "model": "thinker"},
+        )
+
+        background = config.resolve_background()
+        assert background.base_url == "http://gpu0:8000/v1"
+        assert background.model == "thinker"
+        assert background.role == "background"
+        assert config.has_distinct_background() is False
+
+    def test_background_falls_back_to_the_flat_block_too(self) -> None:
+        config = LLMConfig(provider="vllm", base_url="http://only:8000/v1", model="single")
+
+        assert config.resolve_background().base_url == "http://only:8000/v1"
+        assert config.resolve_background().model == "single"
+
+    def test_endpoint_blocks_inherit_shared_defaults(self) -> None:
+        config = LLMConfig(
+            provider="vllm",
+            api_key="shared",
+            timeout=300.0,
+            temperature=0.8,
+            decision_temperature=0.2,
+            primary={"base_url": "http://gpu0:8000/v1", "model": "thinker"},
+            background={"base_url": "http://gpu1:8001/v1", "model": "dreamer",
+                        "temperature": 0.9},
+        )
+
+        primary = config.resolve_primary()
+        background = config.resolve_background()
+
+        assert (primary.api_key, background.api_key) == ("shared", "shared")
+        assert (primary.timeout, background.timeout) == (300.0, 300.0)
+        assert primary.decision_temperature == background.decision_temperature == 0.2
+        # Only the field the block names is overridden.
+        assert primary.temperature == 0.8
+        assert background.temperature == 0.9
+
+    def test_endpoint_may_override_provider(self) -> None:
+        """Nothing forces both minds onto the same provider."""
+        config = LLMConfig(
+            provider="vllm",
+            primary={"base_url": "http://gpu0:8000/v1"},
+            background={"provider": "ollama", "base_url": "http://localhost:11434"},
+        )
+
+        assert config.resolve_primary().provider == "vllm"
+        assert config.resolve_background().provider == "ollama"
+
+    def test_defaults_of_an_endpoint_block_do_not_shadow_shared_values(self) -> None:
+        """A block's pydantic defaults must not masquerade as operator intent."""
+        config = LLMConfig(
+            provider="vllm", model="shared-model", temperature=0.35,
+            primary={"base_url": "http://gpu0:8000/v1"},
+        )
+
+        primary = config.resolve_primary()
+        assert primary.model == "shared-model"
+        assert primary.temperature == 0.35
+
+    def test_resolution_does_not_mutate_the_source_config(self) -> None:
+        config = LLMConfig(
+            provider="vllm",
+            model="shared",
+            primary={"model": "thinker"},
+        )
+        config.resolve_primary()
+
+        assert config.model == "shared"
+        assert config.primary is not None and config.primary.model == "thinker"
+        assert config.resolve_primary().primary is None
+
+    def test_role_in_yaml_is_ignored(self) -> None:
+        """`role` is derived from which endpoint you resolved, never declared."""
+        config = LLMConfig(provider="vllm", role="whatever",
+                           primary={"role": "nonsense", "base_url": "http://gpu0:8000/v1"})
+
+        assert config.resolve_primary().role == "primary"
+        assert config.resolve_background().role == "background"
+
+    def test_nested_endpoint_blocks_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="endpoint blocks are leaves"):
+            LLMConfig(provider="vllm", primary={"background": {"model": "x"}})
+
+    def test_endpoints_load_from_yaml_with_env_interpolation(self, tmp_path: Path) -> None:
+        os.environ["TEST_VLLM_KEY"] = "sk-vllm"
+        os.environ["TEST_VLLM_HOST"] = "10.0.0.5"
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(yaml.dump({
+            "llm": {
+                "provider": "vllm",
+                "api_key": "${TEST_VLLM_KEY}",
+                "primary": {"base_url": "http://${TEST_VLLM_HOST}:8000/v1",
+                            "model": "thinker"},
+                "background": {"base_url": "http://${TEST_VLLM_HOST}:8001/v1",
+                               "model": "dreamer"},
+            },
+        }))
+
+        config = load_config(config_file)
+        primary = config.llm.resolve_primary()
+        background = config.llm.resolve_background()
+
+        assert primary.base_url == "http://10.0.0.5:8000/v1"
+        assert background.base_url == "http://10.0.0.5:8001/v1"
+        assert primary.api_key == background.api_key == "sk-vllm"
+        del os.environ["TEST_VLLM_KEY"]
+        del os.environ["TEST_VLLM_HOST"]
+
+    def test_extra_params_default_to_empty(self) -> None:
+        assert LLMConfig().extra_params == {}
+        assert LLMConfig(extra_params={"top_p": 0.9}).resolve_primary().extra_params == {
+            "top_p": 0.9,
+        }

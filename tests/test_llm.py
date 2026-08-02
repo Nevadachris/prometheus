@@ -20,6 +20,7 @@ from prometheus.llm.anthropic import AnthropicProvider
 from prometheus.llm.openai import OpenAIProvider
 from prometheus.llm.openrouter import OpenRouterProvider
 from prometheus.llm.ollama import OllamaProvider
+from prometheus.llm.vllm import VLLMProvider
 
 
 class TestMessage:
@@ -81,6 +82,11 @@ class TestProviderFactory:
         provider = create_provider(config)
         assert isinstance(provider, OllamaProvider)
 
+    def test_create_vllm_provider(self) -> None:
+        config = LLMConfig(provider="vllm", base_url="http://inference.test:8000/v1")
+        provider = create_provider(config)
+        assert isinstance(provider, VLLMProvider)
+
     def test_unknown_provider_raises(self) -> None:
         config = LLMConfig(provider="unknown")
         with pytest.raises(ValueError, match="Unknown LLM provider"):
@@ -92,6 +98,7 @@ class TestProviderFactory:
             ("openai", LLMConfig(provider="openai", api_key="k")),
             ("openrouter", LLMConfig(provider="openrouter", api_key="k")),
             ("ollama", LLMConfig(provider="ollama")),
+            ("vllm", LLMConfig(provider="vllm")),
         ]
         for name, config in providers:
             provider = create_provider(config)
