@@ -10,7 +10,9 @@ def create_provider(config: LLMConfig) -> LLMProvider:
     """Factory function to create an LLM provider from config.
 
     Args:
-        config: LLM configuration specifying provider type and settings.
+        config: A resolved *endpoint* configuration — `config.llm.resolve_primary()`
+            or `.resolve_background()`, not the raw `llm` block when it carries
+            per-endpoint `primary`/`background` sub-blocks.
 
     Returns:
         Configured LLMProvider instance.
@@ -23,6 +25,7 @@ def create_provider(config: LLMConfig) -> LLMProvider:
         "openai": "prometheus.llm.openai:OpenAIProvider",
         "openrouter": "prometheus.llm.openrouter:OpenRouterProvider",
         "ollama": "prometheus.llm.ollama:OllamaProvider",
+        "vllm": "prometheus.llm.vllm:VLLMProvider",
     }
 
     if config.provider not in provider_map:

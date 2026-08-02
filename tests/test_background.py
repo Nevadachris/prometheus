@@ -21,10 +21,8 @@ import pytest
 
 from prometheus.config import (
     BackgroundConfig,
-    BackgroundLLMConfig,
     LLMConfig,
     PrometheusConfig,
-    resolve_background_llm_config,
 )
 from prometheus.core.background import (
     DRIFTABLE_TRAITS,
@@ -287,39 +285,58 @@ def read_events(event_logger: EventLogger) -> list[dict[str, Any]]:
 
 
 class TestBackgroundLLMConfig:
-    """The background endpoint resolves from the primary block."""
+    """The background endpoint resolves from the primary block.
+
+    The resolver is Phase 3's `LLMConfig.resolve_background()`; these tests
+    assert the properties the background mind depends on, whichever phase
+    supplied the mechanism.
+    """
 
     def test_absent_block_resolves_to_primary(self) -> None:
-        primary = LLMConfig(provider="ollama", model="m", base_url="http://a")
-        resolved = resolve_background_llm_config(primary)
+        llm = LLMConfig(provider="ollama", model="m", base_url="http://a")
+        resolved = llm.resolve_background()
         assert resolved.provider == "ollama"
         assert resolved.base_url == "http://a"
+        assert resolved.role == "background"
         assert resolved.background is None
 
     def test_overrides_inherit_unset_fields(self) -> None:
-        primary = LLMConfig(
+        llm = LLMConfig(
             provider="ollama",
             model="m1",
             base_url="http://a",
             temperature=0.5,
             timeout=42.0,
-            background=BackgroundLLMConfig(base_url="http://b", temperature=0.9),
+            background=LLMConfig(base_url="http://b", temperature=0.9),
         )
-        resolved = resolve_background_llm_config(primary)
+        resolved = llm.resolve_background()
         assert resolved.base_url == "http://b"
         assert resolved.temperature == 0.9
-        # Inherited, not defaulted.
+        # Inherited, not defaulted. A background block naming only base_url and
+        # temperature must not silently acquire pydantic's defaults — that would
+        # put a 30s timeout on the endpoint doing the longest generations, and
+        # would point the provider at `anthropic` instead of the configured one.
         assert resolved.provider == "ollama"
         assert resolved.model == "m1"
         assert resolved.timeout == 42.0
 
-    def test_resolution_does_not_mutate_primary(self) -> None:
-        primary = LLMConfig(
-            model="m1", background=BackgroundLLMConfig(model="m2"),
+    def test_distinct_background_is_detected(self) -> None:
+        shared = LLMConfig(provider="vllm", model="m", base_url="http://a")
+        assert shared.has_distinct_background() is False
+
+        split = LLMConfig(
+            provider="vllm",
+            model="m",
+            base_url="http://a",
+            background=LLMConfig(base_url="http://b"),
         )
-        resolve_background_llm_config(primary)
-        assert primary.model == "m1"
-        assert primary.background is not None
+        assert split.has_distinct_background() is True
+
+    def test_resolution_does_not_mutate_primary(self) -> None:
+        llm = LLMConfig(model="m1", background=LLMConfig(model="m2"))
+        llm.resolve_background()
+        assert llm.model == "m1"
+        assert llm.background is not None
 
     def test_defaults_are_present_in_root_config(self) -> None:
         config = PrometheusConfig()

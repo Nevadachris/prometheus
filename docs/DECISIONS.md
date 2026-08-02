@@ -289,9 +289,150 @@ truthful than wrong memories.
 
 ---
 
+## Phase 3 — vLLM provider (remote, two endpoints)
+
+### `llm.primary` / `llm.background` are overlays on the `llm` block, not replacements
+
+The spec says config "gains `llm.primary` and `llm.background` blocks (each with
+provider, base_url, model, params)". The shape I chose keeps `llm` itself a
+valid endpoint and treats the two named blocks as overlays: fields set at the
+top of `llm` are shared defaults, each block overrides only the fields it
+actually names (detected via pydantic's `model_fields_set`, so a block's own
+defaults never masquerade as operator intent), and `background` unset means the
+background mind shares the primary endpoint. Three reasons. First, the api_key,
+timeout, temperature and decision_temperature are genuinely shared in the real
+deployment — two vLLM processes on one host behind one key — and duplicating
+them per block invites the classic drift bug where one endpoint keeps an old
+timeout. Second, every existing config file, test and call site that reads a
+flat `llm` block keeps working unchanged, so this is additive rather than a
+migration. Third, `llm.primary.background` is meaningless, so a validator
+rejects endpoint blocks that themselves declare endpoints instead of ignoring
+them silently. Consumers must call `resolve_primary()` / `resolve_background()`
+rather than reading `config.llm.base_url`; the two in-tree readers of raw
+`config.llm` fields (`ConsciousnessLoop`'s decision temperature and the CLI
+banner) were converted, since either would otherwise silently ignore a
+per-endpoint override.
+
+### Phase 3 resolves the background endpoint but does not open it
+
+`PrometheusApp` resolves both endpoints, logs both at startup, and stores them
+as `primary_llm_config` / `background_llm_config` — but it only constructs a
+provider for the primary. The background mind is Phase 4's subsystem and owns
+that provider's lifecycle (creation, cadence, `close()`); creating an httpx
+client here that nothing reads and nobody closes would be new dead wiring in a
+repo whose whole problem was dead wiring, and prewarming a GPU for a subsystem
+that does not exist yet is worse than useless. What Phase 4 inherits is the
+resolved config and a provider whose `health_check()` / `prewarm()` it can call
+on its own endpoint with one line each.
+
+### `guided_json` rejection latches off for the run; a parse failure does not
+
+The two-tier structured path mirrors Ollama's, but a remote OpenAI-compatible
+server fails differently from a local one: if the build has no guided-decoding
+backend (or renamed the field, as vLLM has done across versions), tier 1 fails
+with a 4xx on *every* decision, forever. So a 4xx specifically latches
+`_guided_json_supported` off for the process lifetime and subsequent decisions
+go straight to `response_format=json_object` — one wasted round trip per run
+instead of one per think-tick, which on a 30B model is the difference between a
+diagnostic and a tax. A parse failure or a 5xx does NOT latch: a single
+malformed generation is not evidence about the server's capabilities, and
+latching on it would silently downgrade the entity's best decoding path for the
+rest of the night. Both paths are recorded in `last_structured_path` and on the
+per-call INFO line (`path=guided_json` / `path=json_object_fallback`), which is
+this subsystem's `parse_path` analogue.
+
+### Empty content is recovered from `tool_calls` and `reasoning_content`
+
+A vLLM server with a tool parser returns `content: ""` plus `tool_calls`, and
+one with a reasoning parser can return `content: null` plus `reasoning_content`.
+Both would read to the loop as "the entity said nothing", which is exactly the
+silent-passivity failure mode this architecture keeps guarding against. The
+provider serializes tool calls into the content (copying the Ollama provider, so
+the loop's existing tool-intent detection sees them) and falls back to
+`reasoning_content` when that is all the model produced. Order matters: real
+content wins, then tool calls, then reasoning — the least-processed signal the
+model actually emitted.
+
+### A failed health check is loud, logged, and non-fatal
+
+`health_check()` GETs `<base_url>/models` — the configured URL only, with the
+same retry policy as generation, so a vLLM still loading weights gets ~17s of
+grace — and never raises. If the endpoint is down, or up but not serving the
+configured model, the boot continues with an ERROR/WARNING line and an
+`llm.health` JSONL event carrying the outcome. Refusing to boot would be the
+tidier engineering choice and the wrong one for this entity: the loop retries
+every tick, the operator may simply be mid-restart on the inference host, and a
+process that refuses to wake up cannot snapshot, cannot be inspected through the
+API, and loses continuity. The same reasoning that made snapshot failures
+non-fatal in Phase 1 applies here. `llm.prewarm` is emitted the same way, so
+`prometheus analyze` can later separate "the run started cold" from "the run
+started against a dead endpoint".
+
+### Containment is enforced by construction and asserted by a test
+
+The provider has exactly one host: the configured `base_url`, normalized to the
+API root. There is no discovery, no probing, no secondary URL and no
+health-check target other than the configured one — and because "don't add a
+URL" is a rule a future session can violate by accident, `test_vllm.py` parses
+the module's AST and asserts that no string literal outside docstrings contains
+a URL other than the localhost default. `TestContainment` additionally asserts
+that every request made across generate / structured / health / prewarm lands on
+the configured base URL. The API key travels as a bearer header, matching vLLM's
+`--api-key`, so credentials never appear in a URL or a log line.
+
+### The example config now documents the two-endpoint vLLM deployment
+
+`config.example.yaml` previously presented local Ollama as the deployment.
+Phase 3 exists to make the remote two-endpoint vLLM topology real and Phase 4
+requires it, so the example now leads with `provider: vllm` plus `primary`
+(GPU 0, foreground) and `background` (GPU 1, background mind) blocks, with the
+full Ollama and cloud configurations retained immediately below as commented
+alternatives. Nothing was deleted. The URLs are placeholders in the same style
+as the existing `vm.ssh_host` placeholder, because a config carrying a real
+tailnet address does not belong in a public repo; a test asserts the example
+still parses and still resolves two distinct endpoints, so the documentation
+cannot silently drift from the code.
+
+### Found dead: `consciousness.base_tick_rate` is documented but never read
+
+Beyond the baseline audit: `_calculate_tick_rate` interpolates purely between
+`min_tick_rate` and `max_tick_rate` by arousal; `base_tick_rate` has no reader
+anywhere in the code, so "5.0 seconds between ticks" is documentation of
+something that does not happen (at low arousal the loop actually ticks closer to
+`max_tick_rate`). I did not wire it. Per the engineering norms this is the
+"raise it rather than silently expand scope" case: the tick rate is a measured
+mechanism, Phase 6's observation framework explicitly warns that temporal
+findings are tick-rate coupled, and changing the cadence curve during a build
+phase about LLM providers would invalidate cross-run comparisons for a reason
+unrelated to the phase. What I did do is make the documentation honest — the
+config docstring and `config.example.yaml` now say the field is not read and
+which fields actually set the cadence — so nobody tunes a knob that does
+nothing. Wiring it deliberately (anchoring the interpolation at baseline
+arousal) is a good candidate for a later phase that is allowed to move
+behaviour.
+
+### Bug fixed in passing: the LLM provider was never closed on shutdown
+
+`PrometheusApp._startup` created a provider and dropped the reference;
+`_shutdown` stopped the loop and closed the event logger but never called
+`provider.close()`, leaking the httpx client. Harmless with a local Ollama
+socket, less so now that the client holds keep-alive connections to a remote
+inference host across Tailscale. The app now keeps the provider on `self.llm`
+and closes it after the loop stops, guarded so a dead endpoint cannot break
+shutdown. Fixed in place per the engineering norms, covered by the end-to-end
+startup test.
+
+---
+
 ## Phase 4 — The background mind
 
 ### Phase 3 has not run, so `llm.background` lands here — with field-level inheritance
+
+> **Superseded at merge.** Phase 3 landed on main before this branch did, and
+> its endpoint design replaced the one described below — `BackgroundLLMConfig`
+> and `resolve_background_llm_config()` no longer exist. The reasoning is kept
+> because the requirement it defends still holds and Phase 3's design satisfies
+> it. See "Phase 4 reconciliation" at the end of this file.
 
 Phase 4's note says it consumes "Phase 3's provider config", but Phase 3 is
 still NOT STARTED: there is no `vllm` provider and no `llm.primary` /
@@ -444,3 +585,65 @@ is failure-isolated, which means without an endpoint its state is visible only
 in the JSONL log, after the fact. The endpoint returns cadence, running totals,
 the last cycle's report and recent dreams, and is what Phase 6's Background Mind
 UI panel should read from.
+
+---
+
+## Phase 4 reconciliation — merging the background mind onto Phase 3's config
+
+Phase 4 was branched before Phase 3 merged, so it never saw the `vllm` provider
+or the `llm.primary` / `llm.background` endpoint split. Both phases therefore
+built the same thing independently: a background endpoint config with
+field-level inheritance from the primary block. This entry records how the two
+were reconciled at merge.
+
+### Phase 3's endpoint design wins; Phase 4's config half was deleted
+
+Removed from `config.py`: the `BackgroundLLMConfig` model and
+`resolve_background_llm_config()`. What remains is Phase 3's design —
+`LLMConfig.primary` / `.background` as nested `LLMConfig` overlays, resolved via
+`resolve_primary()` / `resolve_background()`.
+
+The two designs agreed on the property that matters, and both were written
+defending it: a background block naming only `base_url` and `model` must
+inherit the primary's temperature, timeout and context settings rather than
+silently acquiring pydantic's defaults. Phase 4 secured it with an
+all-`None` override model; Phase 3 secured it with `model_fields_set`, which
+distinguishes "the operator set this" from "pydantic defaulted this" without
+needing a parallel model whose fields must be kept in sync with `LLMConfig`.
+Phase 3's version also carries `role` (so log lines and `llm.health` /
+`llm.prewarm` events name which mind an endpoint serves), `extra_params`, a
+validator rejecting nested endpoint blocks, and the `has_distinct_background()`
+predicate. It is strictly the more capable of the two, and it was already on
+main with the provider that consumes it.
+
+The merge hazard worth recording: this was **not** a merge conflict. Both phases
+added a field literally named `background` to the `LLMConfig` class body, far
+enough apart that git combined them without complaint. In a Python class body
+the later binding wins, so Phase 3's field survived, Phase 4's
+`BackgroundLLMConfig` became unreachable, and `resolve_background_llm_config()`
+— still called from `server.py` — would have run against a Phase-3-shaped
+object, splatting a full `LLMConfig`'s defaults over the resolved endpoint and
+silently pointing the background mind at `provider="anthropic"` instead of the
+configured vLLM server. A clean merge, a successful import, and a wrong runtime.
+Auto-merged config models deserve the same scrutiny as conflicted ones.
+
+### The background mind now opens its endpoint; Phase 3 deliberately did not
+
+Phase 3 resolved both endpoints and opened only the primary, on the grounds
+that creating a client nothing reads and nobody closes would be new dead wiring.
+That reasoning expires here: the background mind is the reader, and it owns the
+handle's lifecycle. `_startup` now opens a second provider from
+`background_llm_config` — health-checked and prewarmed like the primary — but
+only when `has_distinct_background()` is true. Without a `background` block the
+two configs are identical, so the minds share one provider object rather than
+opening two connections to the same server.
+
+Phase 3's `_prewarm_llm(llm, endpoint: LLMConfig)` signature was kept over
+Phase 4's `(llm, model: str | None)`: passing the resolved endpoint is what lets
+prewarm and health-check events record which mind they belong to. Shutdown
+closes both handles through one loop that dedupes by identity, so a shared
+provider is closed exactly once — replacing the two independent close blocks the
+merge produced. The vLLM boot test that asserted "exactly one provider was
+opened" was documenting Phase 3's temporary state, not an invariant; it now
+asserts one provider per configured endpoint, with a companion test covering the
+shared-provider path.

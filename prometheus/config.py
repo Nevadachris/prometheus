@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def _interpolate_env_vars(value: Any) -> Any:
@@ -28,33 +28,21 @@ def _interpolate_env_vars(value: Any) -> Any:
     return value
 
 
-class BackgroundLLMConfig(BaseModel):
-    """Overrides pointing the background mind at its own inference endpoint.
-
-    The architecture runs two independent single-GPU vLLM instances: the
-    foreground mind (thoughts, decisions, chat) on the primary endpoint and the
-    background mind (dreams, consolidation, identity reflection, summaries) on
-    the secondary one, so a slow dream never blocks a tick.
-
-    Every field is optional and means "inherit from the primary `llm` block".
-    Leaving the whole block unset means the background mind shares the
-    foreground provider — the fallback the build plan specifies.
-    """
-
-    provider: str | None = None
-    model: str | None = None
-    api_key: str | None = None
-    base_url: str | None = None
-    temperature: float | None = None
-    max_tokens: int | None = None
-    timeout: float | None = None
-    num_ctx: int | None = None
-    keep_alive: str | None = None
-    prewarm: bool | None = None
-
-
 class LLMConfig(BaseModel):
-    """LLM provider configuration."""
+    """LLM provider configuration.
+
+    This model is both the *endpoint* shape (provider, model, credentials,
+    generation params) and the container for the two endpoints the architecture
+    uses: `primary` (foreground mind — thoughts, decisions, chat) and
+    `background` (background mind — dreams, consolidation, identity
+    reflection). Fields set at the top level are shared defaults; each nested
+    block overrides only the fields it names. `background` falls back to
+    `primary` entirely when unset.
+
+    Resolve an endpoint with `resolve_primary()` / `resolve_background()` —
+    never read `config.llm.base_url` directly when an endpoint is meant, or a
+    config that sets URLs per endpoint will be silently ignored.
+    """
 
     provider: str = "anthropic"
     model: str = "claude-opus-4-20250514"
@@ -63,10 +51,6 @@ class LLMConfig(BaseModel):
     temperature: float = 0.8
     max_tokens: int = 4096
     timeout: float = 30.0
-
-    background: BackgroundLLMConfig | None = None
-    """Secondary endpoint for the background mind. None = share the primary
-    provider. See `resolve_background_llm_config`."""
 
     # Local-model (Ollama) robustness knobs. Ignored by cloud providers that
     # don't use them, so they're safe to leave set when switching providers.
@@ -87,29 +71,70 @@ class LLMConfig(BaseModel):
     """Issue a tiny generation at startup to load the model into VRAM, so the
     first real tick doesn't time out on a cold load."""
 
+    extra_params: dict[str, Any] = Field(default_factory=dict)
+    """Extra request-body fields merged into every request (vLLM sampler knobs
+    the dedicated fields don't cover: top_p, top_k, repetition_penalty, min_p).
+    `model`, `messages`, `temperature` and `max_tokens` always win over these."""
 
-def resolve_background_llm_config(llm: LLMConfig) -> LLMConfig:
-    """Resolve the background mind's LLM config from the primary block.
+    role: str = "primary"
+    """Which mind this endpoint serves — `primary` (foreground) or `background`.
+    Set by `resolve_primary()` / `resolve_background()`; it labels log lines and
+    events so two endpoints are distinguishable in an overnight run. Setting it
+    by hand in YAML has no effect."""
 
-    Field-level inheritance: a background block that names only `base_url` and
-    `model` keeps the primary's temperature, timeout and robustness knobs. An
-    absent block resolves to the primary config itself, so a single-endpoint
-    deployment needs no extra configuration.
+    primary: "LLMConfig | None" = None
+    """Foreground-mind endpoint. Overrides the top-level fields it names;
+    everything it omits is inherited. Unset = the top-level block IS the
+    primary endpoint (the single-endpoint config shape)."""
 
-    Args:
-        llm: The primary `llm` config block.
+    background: "LLMConfig | None" = None
+    """Background-mind endpoint (its own GPU, its own cadence). Unset = the
+    background mind shares the primary endpoint."""
 
-    Returns:
-        A standalone `LLMConfig` for the background endpoint.
-    """
-    resolved = llm.model_copy(deep=True)
-    overrides = resolved.background
-    resolved.background = None
-    if overrides is None:
-        return resolved
-    for field, value in overrides.model_dump(exclude_none=True).items():
-        setattr(resolved, field, value)
-    return resolved
+    @model_validator(mode="after")
+    def _reject_nested_endpoints(self) -> "LLMConfig":
+        """An endpoint block may not itself declare endpoints.
+
+        `llm.primary.background` looks meaningful and is not; failing loudly at
+        load time beats silently ignoring a URL the operator believed was live.
+        """
+        for name in ("primary", "background"):
+            block = getattr(self, name)
+            if block is not None and (block.primary is not None or block.background is not None):
+                raise ValueError(
+                    f"llm.{name} must not itself define primary/background blocks — "
+                    f"endpoint blocks are leaves"
+                )
+        return self
+
+    def _resolve(self, block: "LLMConfig | None", role: str) -> "LLMConfig":
+        """Merge an endpoint block over the shared top-level defaults."""
+        shared = self.model_dump(exclude={"primary", "background", "role"})
+        if block is not None:
+            # Only fields the block actually names override the shared defaults —
+            # pydantic defaults must not masquerade as operator intent.
+            shared.update({
+                field: getattr(block, field)
+                for field in block.model_fields_set
+                if field not in {"primary", "background", "role"}
+            })
+        return LLMConfig(**shared, role=role)
+
+    def resolve_primary(self) -> "LLMConfig":
+        """The foreground mind's endpoint (thoughts, decisions, chat)."""
+        return self._resolve(self.primary, "primary")
+
+    def resolve_background(self) -> "LLMConfig":
+        """The background mind's endpoint, falling back to the primary's."""
+        return self._resolve(self.background if self.background is not None else self.primary,
+                             "background")
+
+    def has_distinct_background(self) -> bool:
+        """Whether the background mind has its own endpoint block configured."""
+        return self.background is not None
+
+
+LLMConfig.model_rebuild()
 
 
 class DriveConfig(BaseModel):
@@ -181,8 +206,19 @@ class ConsciousnessConfig(BaseModel):
     """Consciousness loop configuration."""
 
     base_tick_rate: float = 5.0
+    """Nominal seconds between ticks. NOT currently read by the loop:
+    `_calculate_tick_rate` interpolates purely between `min_tick_rate` and
+    `max_tick_rate` by arousal. Documented rather than silently wired, because
+    changing the cadence curve changes every run's measured dynamics — see
+    docs/DECISIONS.md (Phase 3)."""
+
     min_tick_rate: float = 1.0
+    """Fastest cadence — reached at maximum arousal or with messages waiting."""
+
     max_tick_rate: float = 30.0
+    """Slowest cadence — approached at rest. This is the effective default
+    cadence at low arousal, not `base_tick_rate`."""
+
     llm_call_threshold: float = 0.5
 
 
