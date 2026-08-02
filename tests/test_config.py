@@ -16,6 +16,7 @@ from prometheus.config import (
     MemoryConfig,
     ConsciousnessConfig,
     IdentityConfig,
+    PersistenceConfig,
     ServerConfig,
     LoggingConfig,
     load_config,
@@ -126,6 +127,14 @@ class TestDefaultConfig:
         assert config.host == "0.0.0.0"
         assert config.port == 8000
 
+    def test_default_persistence_config(self) -> None:
+        config = PersistenceConfig()
+        assert config.enabled is True
+        assert config.path == "data/self_state.json"
+        assert config.snapshot_interval_ticks == 12
+        assert config.snapshot_before_risky_ops is True
+        assert config.fresh_start is False
+
     def test_full_default_config(self) -> None:
         config = PrometheusConfig()
         assert config.llm.provider == "anthropic"
@@ -171,6 +180,23 @@ class TestLoadConfig:
         assert config.identity.name == "TestEntity"
         assert config.consciousness.base_tick_rate == 3.0
 
+    def test_load_persistence_config(self, tmp_path: Path) -> None:
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(yaml.dump({
+            "persistence": {
+                "enabled": True,
+                "path": "state/self.json",
+                "snapshot_interval_ticks": 5,
+                "snapshot_before_risky_ops": False,
+                "fresh_start": True,
+            },
+        }))
+        config = load_config(config_file)
+        assert config.persistence.path == "state/self.json"
+        assert config.persistence.snapshot_interval_ticks == 5
+        assert config.persistence.snapshot_before_risky_ops is False
+        assert config.persistence.fresh_start is True
+
     def test_load_config_with_env_vars(self, tmp_path: Path) -> None:
         os.environ["TEST_CONFIG_API_KEY"] = "sk-secret"
         config_file = tmp_path / "config.yaml"
@@ -183,6 +209,13 @@ class TestLoadConfig:
         config = load_config(config_file)
         assert config.llm.api_key == "sk-secret"
         del os.environ["TEST_CONFIG_API_KEY"]
+
+    def test_example_config_is_loadable(self) -> None:
+        """config.example.yaml is the documented default — it must parse."""
+        example = Path(__file__).resolve().parents[1] / "config.example.yaml"
+        config = load_config(example)
+        assert config.persistence.enabled is True
+        assert config.persistence.snapshot_interval_ticks == 12
 
     def test_load_missing_config(self) -> None:
         with pytest.raises(FileNotFoundError):

@@ -121,6 +121,25 @@ identity:
   agreeableness: 0.7
   neuroticism: 0.3
 
+# ─── Self-State Persistence ──────────────────────────────────────────────────
+# The entity's mutable self — drive levels and satisfaction timestamps, the
+# full emotional state, the identity self-model (traits, interests, values,
+# narrative, relationships), working memory, the tick counter and goal
+# references — is snapshotted to a single JSON file and restored on boot.
+#
+# Writes are atomic (temp file + rename), so a `kill -9` mid-write leaves the
+# previous snapshot intact. Restores put back entity-owned state only: drive
+# tuning below (decay_rate / threshold / satisfaction_rate / weight), the
+# emotional baselines and identity.name stay owned by THIS file, so edits here
+# take effect on the next restart instead of being overridden by the snapshot.
+persistence:
+  enabled: true                       # false = nothing survives a restart
+  path: "data/self_state.json"        # snapshot location
+  snapshot_interval_ticks: 12         # snapshot every N ticks (0 = interval off)
+  snapshot_before_risky_ops: true     # also snapshot before shell/execute_code/write_file/api_call
+  fresh_start: false                  # true = ignore the snapshot and boot clean
+                                      # (the old snapshot is kept as *.superseded-<ts>)
+
 # ─── API Server ──────────────────────────────────────────────────────────────
 server:
   host: "0.0.0.0"

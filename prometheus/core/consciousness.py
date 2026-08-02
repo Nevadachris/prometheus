@@ -31,6 +31,17 @@ from prometheus.core.emotions import (
 from prometheus.core.identity import Identity
 from prometheus.core.thought import ThoughtGenerator, Thought
 from prometheus.core.decision import DecisionEngine, Decision, ActionType
+from prometheus.core.self_state import (
+    RISKY_TOOLS,
+    GoalRefsSnapshot,
+    LoopSnapshot,
+    SelfStateError,
+    SelfStateStore,
+    ThoughtSnapshot,
+    capture_self_state,
+    restore_self_state,
+    summarize_drives,
+)
 from prometheus.memory.working import WorkingMemory
 from prometheus.memory.episodic import EpisodicMemory, Episode
 from prometheus.memory.semantic import SemanticMemory
@@ -105,6 +116,7 @@ class ConsciousnessLoop:
         semantic_memory: SemanticMemory | None = None,
         procedural_memory: ProceduralMemory | None = None,
         tool_registry: ToolRegistry | None = None,
+        self_state_store: SelfStateStore | None = None,
     ) -> None:
         self._config = config
         self._consciousness_config = config.consciousness
@@ -182,22 +194,43 @@ class ConsciousnessLoop:
         # Successful command memory: [(command_pattern, result_hash, tick_number)]
         self._recent_commands: list[tuple[str, str, int]] = []
 
+        # Self-state persistence — continuity across restarts
+        self._persistence_config = config.persistence
+        self._self_state_store = self_state_store
+        if self._self_state_store is None and config.persistence.enabled:
+            self._self_state_store = SelfStateStore(config.persistence.path)
+        self._restore_attempted: bool = False
+        self._restored_from_snapshot: bool = False
+        self._last_snapshot_tick: int = 0
+        # Goal references travel in the snapshot from Phase 1 so that Phase 2's
+        # goal layer inherits continuity instead of having to add it.
+        self._goal_refs: GoalRefsSnapshot = GoalRefsSnapshot()
+
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
     async def start(self) -> None:
-        """Start the consciousness loop."""
+        """Start the consciousness loop.
+
+        Persisted self-state is restored *before* the clock starts, so the
+        first tick's `dt` measures time since boot rather than time since the
+        snapshot — drives resume where they were instead of jumping by however
+        long the entity was down.
+        """
         if self._is_running:
             return
+        await self.restore_self_state()
         self._is_running = True
         self._last_tick_time = time.time()
         self._task = asyncio.create_task(self._run())
         logger.info(f"Consciousness loop started for {self._identity.name}")
         await self._event_bus.emit("consciousness.started", {
             "entity": self._identity.name,
+            "restored": self._restored_from_snapshot,
+            "tick_number": self._tick_number,
         })
 
     async def stop(self) -> None:
-        """Stop the consciousness loop."""
+        """Stop the consciousness loop, snapshotting self-state on the way out."""
         self._is_running = False
         if self._task:
             self._task.cancel()
@@ -206,6 +239,17 @@ class ConsciousnessLoop:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        # Graceful shutdown is the one moment we can capture the self exactly.
+        # But only if there is a lived self to capture: a process that dies
+        # before the loop wakes up must not overwrite a good snapshot with the
+        # default state it booted with.
+        if self._restore_attempted or self._tick_number > 0:
+            await self.snapshot_self_state(reason="shutdown")
+        else:
+            logger.info(
+                "[self_state] shutdown snapshot skipped — loop never started, "
+                "nothing lived to persist",
+            )
         logger.info("Consciousness loop stopped")
         await self._event_bus.emit("consciousness.stopped", {})
 
@@ -224,6 +268,257 @@ class ConsciousnessLoop:
         await self._message_queue.put({"role": role, "content": content})
         # Reset message cooldown when user interacts
         self._consecutive_messages = 0
+
+    # ── Self-State Persistence ────────────────────────────────────────────
+
+    @property
+    def restored_from_snapshot(self) -> bool:
+        """Whether this session resumed from a persisted self-state snapshot."""
+        return self._restored_from_snapshot
+
+    async def restore_self_state(self) -> bool:
+        """Load persisted self-state, if any. Idempotent; never raises.
+
+        A snapshot that cannot be parsed is quarantined rather than deleted,
+        and the entity boots clean — a corrupt file must not be able to keep
+        the entity from waking up.
+
+        Returns:
+            True if state was restored from a snapshot.
+        """
+        if self._restore_attempted:
+            return self._restored_from_snapshot
+        self._restore_attempted = True
+
+        cfg = self._persistence_config
+        store = self._self_state_store
+
+        if store is None or not cfg.enabled:
+            await self._log_fresh_start("persistence_disabled")
+            return False
+
+        if cfg.fresh_start:
+            superseded = store.quarantine("superseded")
+            await self._log_fresh_start(
+                "fresh_start_flag",
+                {"superseded_path": str(superseded) if superseded else None},
+            )
+            return False
+
+        if not store.exists():
+            await self._log_fresh_start("no_snapshot", {"path": str(store.path)})
+            return False
+
+        try:
+            snapshot = store.load()
+        except SelfStateError as exc:
+            quarantined = store.quarantine("corrupt")
+            logger.error(
+                "[self_state] restore FAILED restore_path=corrupt_snapshot path=%s "
+                "quarantined=%s error=%s",
+                store.path, quarantined, exc,
+            )
+            await self._event_logger.log_self_state_event(
+                "restore_failed",
+                reason="corrupt_snapshot",
+                data={
+                    "path": str(store.path),
+                    "quarantined_path": str(quarantined) if quarantined else None,
+                    "error": str(exc),
+                },
+            )
+            await self._log_fresh_start("corrupt_snapshot", {"path": str(store.path)})
+            return False
+
+        report = restore_self_state(
+            snapshot,
+            drives=self._drives,
+            emotions=self._emotions,
+            identity=self._identity,
+            working_memory=self._working_memory,
+        )
+        self._tick_number = snapshot.tick_number
+        self._last_snapshot_tick = snapshot.tick_number
+        self._apply_loop_snapshot(snapshot.loop)
+        self._goal_refs = snapshot.goals
+        self._restored_from_snapshot = True
+
+        if report.name_conflict:
+            logger.info(
+                "[self_state] snapshot names the entity %r but config says %r — "
+                "config wins (the entity cannot rename itself)",
+                report.name_conflict, self._identity.name,
+            )
+
+        logger.info(
+            "[self_state] restored restore_path=snapshot tick=%d asleep=%.1fs | "
+            "drives: %s | mood=%r wm=%d relationships=%d goals=%d path=%s",
+            snapshot.tick_number,
+            report.age_seconds,
+            summarize_drives(snapshot.drives),
+            self._emotions.get_mood_summary(),
+            report.working_memory_items,
+            report.relationships_restored,
+            report.goal_ids,
+            store.path,
+        )
+        await self._event_logger.log_self_state_event(
+            "restored",
+            reason="snapshot",
+            data={
+                "path": str(store.path),
+                "snapshot_reason": snapshot.reason,
+                "report": report.model_dump(),
+                "drives": {d.name: d.value for d in snapshot.drives},
+                "mood": self._emotions.get_mood_summary(),
+                "self_narrative": self._identity.self_narrative,
+            },
+        )
+        await self._event_bus.emit("self_state.restored", {
+            "tick_number": snapshot.tick_number,
+            "age_seconds": report.age_seconds,
+            "working_memory_items": report.working_memory_items,
+            "mood": self._emotions.get_mood_summary(),
+        })
+        return True
+
+    async def snapshot_self_state(self, reason: str = "manual") -> bool:
+        """Persist the current self-state atomically. Never raises.
+
+        Snapshotting must never be able to take the loop down with it, so
+        every failure is logged and swallowed.
+
+        Args:
+            reason: Provenance — interval / shutdown / risky_op / manual.
+
+        Returns:
+            True if a snapshot was written.
+        """
+        store = self._self_state_store
+        if store is None or not self._persistence_config.enabled:
+            return False
+
+        started = time.perf_counter()
+        try:
+            snapshot = capture_self_state(
+                drives=self._drives,
+                emotions=self._emotions,
+                identity=self._identity,
+                working_memory=self._working_memory,
+                tick_number=self._tick_number,
+                loop=self._capture_loop_snapshot(),
+                goals=self._goal_refs,
+                reason=reason,
+            )
+            written = store.save(snapshot)
+        except Exception as exc:
+            logger.exception(
+                "[self_state] snapshot FAILED reason=%s tick=%d path=%s",
+                reason, self._tick_number, store.path,
+            )
+            await self._event_logger.log_self_state_event(
+                "snapshot_failed",
+                reason=reason,
+                data={
+                    "path": str(store.path),
+                    "tick_number": self._tick_number,
+                    "error": str(exc),
+                },
+            )
+            return False
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self._last_snapshot_tick = self._tick_number
+
+        logger.info(
+            "[self_state] snapshot reason=%s tick=%d | drives: %s | "
+            "wm=%d bytes=%d ms=%.1f path=%s",
+            reason,
+            self._tick_number,
+            summarize_drives(snapshot.drives),
+            len(snapshot.working_memory),
+            written,
+            elapsed_ms,
+            store.path,
+        )
+        await self._event_logger.log_self_state_event(
+            "snapshot",
+            reason=reason,
+            data={
+                "path": str(store.path),
+                "tick_number": self._tick_number,
+                "schema_version": snapshot.schema_version,
+                "bytes": written,
+                "duration_ms": elapsed_ms,
+                "drives": {d.name: d.value for d in snapshot.drives},
+                "emotions": snapshot.emotions.to_dict(),
+                "mood": self._emotions.get_mood_summary(),
+                "working_memory_items": len(snapshot.working_memory),
+                "goal_ids": len(snapshot.goals.goal_ids),
+            },
+        )
+        await self._event_bus.emit("self_state.snapshot", {
+            "reason": reason,
+            "tick_number": self._tick_number,
+            "bytes": written,
+        })
+        return True
+
+    async def _log_fresh_start(
+        self, reason: str, data: dict[str, Any] | None = None,
+    ) -> None:
+        """Record that this session began with a clean self, and why."""
+        logger.info("[self_state] fresh start restore_path=%s", reason)
+        await self._event_logger.log_self_state_event(
+            "fresh_start", reason=reason, data=data or {},
+        )
+
+    def _capture_loop_snapshot(self) -> LoopSnapshot:
+        """Package the loop's behavioural bookkeeping for persistence."""
+        thought: ThoughtSnapshot | None = None
+        if self._current_thought is not None:
+            thought = ThoughtSnapshot(
+                content=self._current_thought.content,
+                thought_type=self._current_thought.thought_type,
+                triggered_by=self._current_thought.triggered_by,
+                timestamp=self._current_thought.timestamp,
+                tool_intent=self._current_thought.tool_intent,
+            )
+
+        return LoopSnapshot(
+            ticks_since_action=self._ticks_since_action,
+            consecutive_thoughts=self._consecutive_thoughts,
+            consecutive_messages=self._consecutive_messages,
+            pending_tool_intent=self._pending_tool_intent,
+            last_action_result=self._last_action_result,
+            current_thought=thought,
+            used_actions=sorted(self._used_actions),
+            tools_used_this_session=sorted(self._tools_used_this_session),
+            failed_commands=list(self._failed_commands),
+            recent_commands=list(self._recent_commands),
+        )
+
+    def _apply_loop_snapshot(self, loop: LoopSnapshot) -> None:
+        """Restore the loop's behavioural bookkeeping from a snapshot."""
+        self._ticks_since_action = loop.ticks_since_action
+        self._consecutive_thoughts = loop.consecutive_thoughts
+        self._consecutive_messages = loop.consecutive_messages
+        self._pending_tool_intent = loop.pending_tool_intent
+        self._last_action_result = loop.last_action_result
+        self._used_actions = set(loop.used_actions)
+        self._tools_used_this_session = set(loop.tools_used_this_session)
+        self._failed_commands = [tuple(cmd) for cmd in loop.failed_commands]
+        self._recent_commands = [tuple(cmd) for cmd in loop.recent_commands]
+
+        if loop.current_thought is not None:
+            snap = loop.current_thought
+            self._current_thought = Thought(
+                content=snap.content,
+                thought_type=snap.thought_type,
+                triggered_by=snap.triggered_by,
+                timestamp=snap.timestamp or time.time(),
+                tool_intent=snap.tool_intent,
+            )
 
     # ── Main Loop ─────────────────────────────────────────────────────────
 
@@ -321,6 +616,12 @@ class ConsciousnessLoop:
 
         # 9. LOG
         await self._log(state_before, perceptions, thought, decision, action_result)
+
+        # 10. PERSIST — periodic self-state snapshot, so a hard kill costs at
+        # most `snapshot_interval_ticks` of lived experience.
+        interval = self._persistence_config.snapshot_interval_ticks
+        if interval > 0 and self._tick_number % interval == 0:
+            await self.snapshot_self_state(reason="interval")
 
         # Periodic maintenance
         if self._consolidation.should_consolidate():
@@ -636,6 +937,13 @@ class ConsciousnessLoop:
     async def _act(self, decision: Decision) -> str:
         """Execute the decided action."""
         if decision.action_type == ActionType.TOOL_USE and decision.tool_name:
+            # Snapshot before anything that can hang, crash the process, or
+            # change the world — a kill during the action then costs the
+            # action, not the session.
+            if (self._persistence_config.snapshot_before_risky_ops
+                    and decision.tool_name in RISKY_TOOLS):
+                await self.snapshot_self_state(reason="risky_op")
+
             result = await self._tools.execute(
                 decision.tool_name, **decision.tool_args,
             )

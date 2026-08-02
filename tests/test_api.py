@@ -77,6 +77,7 @@ def config() -> PrometheusConfig:
 def consciousness_loop(tmp_path: Path) -> ConsciousnessLoop:
     """Create a consciousness loop with mock LLM for testing."""
     config = PrometheusConfig()
+    config.persistence.path = str(tmp_path / "self_state.json")
     llm = MockLLMProvider()
     event_bus = EventBus(namespace="test")
     event_logger = EventLogger(log_path=str(tmp_path / "events.jsonl"))
@@ -271,6 +272,13 @@ class TestMemoriesEndpoint:
     def test_get_memories_with_limit(self, app_with_consciousness: TestClient) -> None:
         response = app_with_consciousness.get("/api/memories?limit=5")
         assert response.status_code == 200
+
+    def test_get_memories_with_query(self, app_with_consciousness: TestClient) -> None:
+        """The query path called EpisodicMemory.retrieve with a keyword it does
+        not accept, so any search raised TypeError."""
+        response = app_with_consciousness.get("/api/memories?query=curiosity&limit=3")
+        assert response.status_code == 200
+        assert "memories" in response.json()
 
 
 class TestIdentityEndpoint:
