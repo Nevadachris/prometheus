@@ -168,7 +168,13 @@ goals:
   max_active_goals: 3                 # novelty may spawn new goals only below this
   review_mode: false                  # true = new goals start PENDING until approved
                                       # via POST /api/goals/{id}/approve (or rejected)
-  spawn_cooldown_ticks: 20            # min ticks between spawns
+  spawn_cooldown_ticks: 20            # min ticks between spawn attempts
+  duplicate_similarity_threshold: 0.6 # a candidate goal this similar to a live
+                                      # one (active/pending/paused) is not
+                                      # spawned — a model repeating its spawn
+                                      # payload would otherwise fill every slot
+                                      # with near-identical goals. Symmetric
+                                      # word overlap, so >1.0 disables it.
   staleness_weight: 0.3               # boost for not-recently-selected goals (0 = off)
   staleness_horizon_ticks: 24         # ticks of neglect at which the boost saturates
   valence_gain: 2.0                   # how strongly recent outcome valence scales selection
@@ -265,11 +271,19 @@ safety:
   kill_file_path: "data/STOP"         # touch this file to stop the entity
 
 # ─── API Server ──────────────────────────────────────────────────────────────
+# The Observer API is UNAUTHENTICATED. POST /api/chat talks to the entity,
+# the goal approve/reject endpoints drive review mode, and POST /api/config
+# changes drive thresholds and the tick cadence at runtime — so whatever can
+# reach this port controls the entity. Hence loopback by default.
+# To watch it from another machine, prefer an SSH tunnel
+# (`ssh -L 8000:127.0.0.1:8000 prometheus-lxc`). If you must bind an
+# interface, bind the tailscale address specifically — never "0.0.0.0" —
+# and keep the Tailscale ACL in front of it. See docs/OPERATIONS.md §8.
 server:
-  host: "0.0.0.0"
+  host: "127.0.0.1"                   # override: "100.x.y.z" (tailnet address)
   port: 8000
-  cors_origins:
-    - "http://localhost:5173"
+  cors_origins:                       # browser origins for the Observer UI;
+    - "http://localhost:5173"         # not access control — curl ignores CORS
 
 # ─── Search Provider ─────────────────────────────────────────────────────────
 # Brave Search API is the primary search provider. Get a free API key at

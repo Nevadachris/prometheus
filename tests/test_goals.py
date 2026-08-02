@@ -29,6 +29,8 @@ from prometheus.core.goals import (
     ValenceEntry,
     compress_query,
     extract_project_artifacts,
+    goal_similarity,
+    text_similarity,
     word_overlap,
 )
 from prometheus.events.bus import EventBus
@@ -59,6 +61,21 @@ SPAWN_PAYLOAD: dict[str, Any] = {
         },
     ],
     "drives_served": {"curiosity": 0.8, "competence": 0.6, "novelty": 0.7},
+}
+
+# A goal that shares no content words with SPAWN_PAYLOAD — for tests that need
+# a second, genuinely distinct object of wanting past the duplicate guard.
+SECOND_SPAWN_PAYLOAD: dict[str, Any] = {
+    "title": "Chart tidal patterns near the harbour",
+    "description": (
+        "Collect published tide tables for one harbour and plot how the daily "
+        "highs drift across a lunar month."
+    ),
+    "open_questions": ["Where are historical tide tables published openly?"],
+    "next_actions": [
+        {"description": "Locate an open tide-table archive", "tool": "web_search"},
+    ],
+    "drives_served": {"curiosity": 0.7},
 }
 
 
@@ -266,6 +283,40 @@ class TestHeuristics:
         )
         assert len(query.split()) <= 8
         assert query.startswith("Search for fractal")
+
+    def test_text_similarity_is_symmetric(self) -> None:
+        a, b = "fractal rendering algorithms", "algorithms rendering fractals"
+        assert text_similarity(a, b) == text_similarity(b, a)
+        assert text_similarity(a, a) == pytest.approx(1.0)
+
+    def test_text_similarity_is_not_inflated_by_containment(self) -> None:
+        """The directional measure says 1.0 here; the symmetric one must not."""
+        short, long = "fractals", "fractals rendered with escape-time colouring"
+        assert word_overlap(short, long) == pytest.approx(1.0)
+        assert text_similarity(short, long) < 0.5
+
+    def test_text_similarity_without_content_words(self) -> None:
+        assert text_similarity("", "anything") == 0.0
+        assert text_similarity("a an of", "a an of") == 0.0
+
+    def test_goal_similarity_catches_a_reworded_title(self) -> None:
+        """Same goal, new label: the body comparison has to carry it."""
+        score = goal_similarity(
+            "Build a fractal art generator",
+            "Create a small Python project that renders fractal images.",
+            "Fractal generator project",
+            "Create a small Python project that renders fractal images.",
+        )
+        assert score >= 0.6
+
+    def test_goal_similarity_separates_different_goals(self) -> None:
+        score = goal_similarity(
+            "Build a fractal art generator",
+            "Create a small Python project that renders fractal images.",
+            "Chart tidal patterns near the harbour",
+            "Collect published tide tables and plot the daily highs.",
+        )
+        assert score < 0.6
 
 
 # ── Store ────────────────────────────────────────────────────────────────────
@@ -521,7 +572,8 @@ class TestSpawning:
 
     @pytest.mark.asyncio
     async def test_spawn_cooldown(self, tmp_path: Path) -> None:
-        system = make_system(tmp_path, llm=GoalAwareLLM(), spawn_cooldown_ticks=20)
+        llm = GoalAwareLLM()
+        system = make_system(tmp_path, llm=llm, spawn_cooldown_ticks=20)
         drives = make_drives(novelty=0.9)
         first = await system.maybe_spawn_goal(
             5, drives, thought_content="idea one", available_tools=[],
@@ -533,6 +585,9 @@ class TestSpawning:
         )
         assert second is None
 
+        # A genuinely different goal, so the cooldown is what this test
+        # measures rather than the duplicate guard (see TestDuplicateGuard).
+        llm.spawn_payload = SECOND_SPAWN_PAYLOAD
         third = await system.maybe_spawn_goal(
             26, drives, thought_content="idea three", available_tools=[],
         )
@@ -608,6 +663,220 @@ class TestSpawning:
         assert spawned[0]["data"]["motivated_by_thought"] == "the motivating thought"
         assert spawned[0]["state_before"] is None
         assert spawned[0]["state_after"]["title"] == SPAWN_PAYLOAD["title"]
+
+
+# ── Duplicate guard ──────────────────────────────────────────────────────────
+
+
+class TestDuplicateGuard:
+    """A model repeating its spawn payload must not fill every goal slot.
+
+    Without the guard the entity ends up with near-identical goals up to
+    `max_active_goals`, and selection thrashes between them: staleness boosts
+    whichever was NOT just picked, so the tie rotates every tick and no goal
+    accumulates investment.
+    """
+
+    @pytest.mark.asyncio
+    async def test_repeated_payload_spawns_once(self, tmp_path: Path) -> None:
+        system = make_system(
+            tmp_path, llm=GoalAwareLLM(), spawn_cooldown_ticks=0,
+        )
+        drives = make_drives(novelty=0.9)
+
+        first = await system.maybe_spawn_goal(
+            1, drives, thought_content="a fractal thought", available_tools=[],
+        )
+        assert first is not None
+
+        for tick in range(2, 8):
+            assert await system.maybe_spawn_goal(
+                tick, drives,
+                thought_content="a fractal thought",
+                available_tools=[],
+            ) is None
+
+        assert system.store.count(GoalStatus.ACTIVE) == 1
+
+    @pytest.mark.asyncio
+    async def test_distinct_goal_still_spawns(self, tmp_path: Path) -> None:
+        """The guard refuses duplicates, not second goals."""
+        llm = GoalAwareLLM()
+        system = make_system(tmp_path, llm=llm, spawn_cooldown_ticks=0)
+        drives = make_drives(novelty=0.9)
+
+        assert await system.maybe_spawn_goal(
+            1, drives, thought_content="first", available_tools=[],
+        ) is not None
+        llm.spawn_payload = SECOND_SPAWN_PAYLOAD
+        second = await system.maybe_spawn_goal(
+            2, drives, thought_content="second", available_tools=[],
+        )
+        assert second is not None
+        assert second.title == SECOND_SPAWN_PAYLOAD["title"]
+        assert system.store.count(GoalStatus.ACTIVE) == 2
+
+    @pytest.mark.asyncio
+    async def test_find_duplicate_reports_the_match(self, tmp_path: Path) -> None:
+        system = make_system(tmp_path)
+        existing = make_goal()
+        system.store.save(existing)
+
+        found = system.find_duplicate(existing.title, existing.description)
+        assert found is not None
+        matched, score = found
+        assert matched.id == existing.id
+        assert score == pytest.approx(1.0)
+
+        assert system.find_duplicate(
+            SECOND_SPAWN_PAYLOAD["title"], SECOND_SPAWN_PAYLOAD["description"],
+        ) is None
+
+    @pytest.mark.asyncio
+    async def test_can_spawn_refuses_a_duplicate_candidate(
+        self, tmp_path: Path,
+    ) -> None:
+        """Conditions hold until the candidate turns out to already exist."""
+        system = make_system(tmp_path)
+        drives = make_drives(novelty=0.9)
+        existing = make_goal()
+        system.store.save(existing)
+
+        assert system.can_spawn(1, drives) is True
+        assert system.can_spawn(
+            1, drives, title=existing.title, description=existing.description,
+        ) is False
+
+    @pytest.mark.asyncio
+    async def test_paused_goals_block_their_twin(self, tmp_path: Path) -> None:
+        """Pausing for frustration must not be undone by respawning the same goal."""
+        system = make_system(
+            tmp_path, llm=GoalAwareLLM(), spawn_cooldown_ticks=0,
+        )
+        system.store.save(make_goal(
+            title=SPAWN_PAYLOAD["title"],
+            description=SPAWN_PAYLOAD["description"],
+            status=GoalStatus.PAUSED,
+        ))
+
+        # A paused goal frees its slot (Phase 2), so only the guard stops this.
+        spawned = await system.maybe_spawn_goal(
+            5, make_drives(novelty=0.9),
+            thought_content="the same fractal thought",
+            available_tools=[],
+        )
+        assert spawned is None
+
+    @pytest.mark.asyncio
+    async def test_completed_goals_do_not_block(self, tmp_path: Path) -> None:
+        """History is not the present: returning to a finished goal is a choice."""
+        system = make_system(tmp_path, llm=GoalAwareLLM())
+        system.store.save(make_goal(
+            title=SPAWN_PAYLOAD["title"],
+            description=SPAWN_PAYLOAD["description"],
+            status=GoalStatus.COMPLETED,
+        ))
+
+        spawned = await system.maybe_spawn_goal(
+            5, make_drives(novelty=0.9),
+            thought_content="that fractal thing again",
+            available_tools=[],
+        )
+        assert spawned is not None
+
+    @pytest.mark.asyncio
+    async def test_heuristic_fallback_duplicates_are_caught(
+        self, tmp_path: Path,
+    ) -> None:
+        """Both spawn paths go through the same gate."""
+        system = make_system(
+            tmp_path, llm=GoalAwareLLM(spawn_error=True), spawn_cooldown_ticks=0,
+        )
+        drives = make_drives(novelty=0.9)
+        thought = "I should map how my own drive curves bend under load."
+
+        first = await system.maybe_spawn_goal(
+            1, drives, thought_content=thought, available_tools=[],
+        )
+        assert first is not None and first.origin == "heuristic_fallback"
+        assert await system.maybe_spawn_goal(
+            2, drives, thought_content=thought, available_tools=[],
+        ) is None
+
+    @pytest.mark.asyncio
+    async def test_suppression_restarts_the_cooldown(self, tmp_path: Path) -> None:
+        """The refused attempt still cost a generation, so it counts as one."""
+        llm = GoalAwareLLM()
+        system = make_system(tmp_path, llm=llm, spawn_cooldown_ticks=20)
+        drives = make_drives(novelty=0.9)
+
+        assert await system.maybe_spawn_goal(
+            1, drives, thought_content="first", available_tools=[],
+        ) is not None
+
+        assert await system.maybe_spawn_goal(
+            21, drives, thought_content="again", available_tools=[],
+        ) is None
+        assert system.last_spawn_tick == 21
+        assert llm.spawn_calls == 2
+
+        # A distinct goal now waits out the cooldown the suppression restarted.
+        llm.spawn_payload = SECOND_SPAWN_PAYLOAD
+        assert await system.maybe_spawn_goal(
+            30, drives, thought_content="third", available_tools=[],
+        ) is None
+        assert llm.spawn_calls == 2  # refused before the LLM was asked
+        assert await system.maybe_spawn_goal(
+            41, drives, thought_content="third", available_tools=[],
+        ) is not None
+
+    @pytest.mark.asyncio
+    async def test_threshold_above_one_disables_the_guard(
+        self, tmp_path: Path,
+    ) -> None:
+        system = make_system(
+            tmp_path, llm=GoalAwareLLM(), spawn_cooldown_ticks=0,
+            duplicate_similarity_threshold=1.01,
+        )
+        drives = make_drives(novelty=0.9)
+
+        assert await system.maybe_spawn_goal(
+            1, drives, thought_content="a fractal thought", available_tools=[],
+        ) is not None
+        assert await system.maybe_spawn_goal(
+            2, drives, thought_content="a fractal thought", available_tools=[],
+        ) is not None
+        assert system.store.count(GoalStatus.ACTIVE) == 2
+
+    @pytest.mark.asyncio
+    async def test_suppression_is_audited(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "events.jsonl"
+        system = make_system(
+            tmp_path, llm=GoalAwareLLM(), spawn_cooldown_ticks=0,
+            event_logger=EventLogger(log_path=str(log_path)),
+        )
+        drives = make_drives(novelty=0.9)
+
+        first = await system.maybe_spawn_goal(
+            1, drives, thought_content="the motivating thought", available_tools=[],
+        )
+        await system.maybe_spawn_goal(
+            2, drives, thought_content="the motivating thought", available_tools=[],
+        )
+
+        events = read_events(log_path)
+        assert len([e for e in events if e["event_type"] == "goal.spawned"]) == 1
+        suppressed = [
+            e for e in events if e["event_type"] == "goal.spawn_suppressed"
+        ]
+        assert len(suppressed) == 1
+        data = suppressed[0]["data"]
+        assert data["goal_id"] == first.id           # what it duplicated
+        assert data["reason"] == "duplicate_of_live_goal"
+        assert data["similarity"] >= data["threshold"]
+        assert data["candidate"]["title"] == SPAWN_PAYLOAD["title"]
+        assert data["candidate"]["origin"] == "llm_structured"
+        assert data["motivated_by_thought"] == "the motivating thought"
 
 
 # ── Review mode transitions ──────────────────────────────────────────────────

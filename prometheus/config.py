@@ -260,8 +260,17 @@ class GoalsConfig(BaseModel):
     after being approved via `POST /api/goals/{id}/approve`."""
 
     spawn_cooldown_ticks: int = 20
-    """Minimum ticks between goal spawns, so a high-novelty stretch cannot
-    fill every goal slot in consecutive ticks."""
+    """Minimum ticks between goal spawn attempts, so a high-novelty stretch
+    cannot fill every goal slot in consecutive ticks. A spawn suppressed as a
+    duplicate restarts this cooldown too — the attempt cost a generation."""
+
+    duplicate_similarity_threshold: float = 0.6
+    """A candidate goal whose title, or whose title+description body, overlaps
+    a live goal's (active / pending / paused) by at least this fraction is not
+    spawned: a model that keeps returning the same spawn payload would
+    otherwise fill every slot with near-identical goals that selection then
+    thrashes between. Similarity is symmetric content-word overlap, so it
+    cannot exceed 1.0 — set this above 1.0 to disable the guard."""
 
     staleness_weight: float = 0.3
     """How strongly not-recently-selected goals are boosted during selection.
@@ -458,11 +467,31 @@ class SafetyConfig(BaseModel):
 
 
 class ServerConfig(BaseModel):
-    """API server configuration."""
+    """API server configuration.
 
-    host: str = "0.0.0.0"
+    The Observer API is **unauthenticated**: anything that can reach it can
+    talk to the entity (`POST /api/chat`), approve or reject its goals, and
+    mutate drive and consciousness config at runtime (`POST /api/config`).
+    That is why `host` defaults to loopback — see the docstring below and
+    `docs/OPERATIONS.md` §8.
+    """
+
+    host: str = "127.0.0.1"
+    """Address the API server binds. Loopback by default: the API has no
+    authentication, so binding it to a reachable interface hands control of
+    the entity to anyone who can route to the port. Override deliberately —
+    `server.host` here or `prometheus start --host` — and only to an address
+    already protected by something else (the tailscale interface behind an
+    ACL, or a reverse proxy that authenticates). Binding `0.0.0.0` on the LXC
+    publishes the entity's controls to every interface it has."""
+
     port: int = 8000
+    """TCP port for the API and the `/ws/consciousness` WebSocket."""
+
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    """Origins the browser Observer may call from (the Vite dev server by
+    default). CORS is a browser-side control, not access control: it does not
+    restrict `curl`, which is what `host` is for."""
 
 
 class LoggingConfig(BaseModel):

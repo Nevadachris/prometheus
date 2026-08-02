@@ -666,3 +666,46 @@ class TestPrometheusApp:
         prometheus = PrometheusApp(config)
         middleware_classes = [m.cls.__name__ for m in prometheus.app.user_middleware]
         assert "CORSMiddleware" in middleware_classes
+
+
+# ── Exposure ─────────────────────────────────────────────────────────────────
+
+
+class TestApiExposure:
+    """The API is unauthenticated, so where it binds is a safety property.
+
+    `POST /api/chat`, the goal approve/reject endpoints and `POST /api/config`
+    all act on the running entity with no credential of any kind — hence the
+    loopback default and the startup warning when it is overridden.
+    """
+
+    def test_default_bind_is_loopback(self) -> None:
+        assert PrometheusConfig().server.host == "127.0.0.1"
+
+    def test_unauthenticated_endpoints_have_no_dependencies(self) -> None:
+        """Pins the fact the loopback default and three documents rest on.
+
+        README, OPERATIONS.md §8 and `ServerConfig` all say these endpoints act
+        on the entity with no credential. A session that adds auth must fail
+        here and update those claims — and must add it to every acting route,
+        not the one it happened to be looking at.
+        """
+        acting_paths = {"/chat", "/config", "/goals/{goal_id}/approve"}
+        for route in router.routes:
+            if getattr(route, "path", None) in acting_paths:
+                assert route.dependencies == []
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.1.5", "localhost", "::1"])
+    def test_loopback_addresses(self, host: str) -> None:
+        from prometheus.main import _is_loopback
+
+        assert _is_loopback(host) is True
+
+    @pytest.mark.parametrize(
+        "host", ["0.0.0.0", "100.64.0.7", "192.168.1.20", "::", "", "prometheus-lxc"],
+    )
+    def test_non_loopback_addresses_warn(self, host: str) -> None:
+        """Anything unparseable counts as exposed — a missed warning is worse."""
+        from prometheus.main import _is_loopback
+
+        assert _is_loopback(host) is False

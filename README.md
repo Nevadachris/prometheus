@@ -300,6 +300,12 @@ and halts the loop and the background mind cleanly while the API stays up so
 you can inspect it); and an outbound audit that emits a `net_request` event
 with the full URL *before* every request any network tool makes.
 
+The Observer API is **unauthenticated** — chat, goal approve/reject and
+`POST /api/config` all act on the running entity — so `server.host` defaults to
+`127.0.0.1`. Tunnel to it (`ssh -L 8000:127.0.0.1:8000 …`) rather than binding
+an interface; if you must bind one, bind a single tailnet address behind the
+ACL, never `0.0.0.0`. Startup warns loudly whenever the bind is not loopback.
+
 **Outside the repo** — Tailscale ACLs, vLLM bound to the tailnet with API-key
 auth, an SSH forced-command wrapper, snapshots, log shipping and a watchdog.
 All of it is written down in **[docs/OPERATIONS.md](docs/OPERATIONS.md)**,
@@ -486,6 +492,27 @@ Over 800 tests, green. They include a real `kill -9` subprocess restart, mock LL
 providers driving the full loop, AST assertions that the vLLM provider contains
 no URL other than the configured one, and end-to-end coverage of goal review
 mode through its HTTP endpoints.
+
+Two things a fresh clone needs before the suite passes:
+
+- **Network, once.** Episodic memory is ChromaDB, which fetches its default
+  embedding model (`all-MiniLM-L6-v2`, an ~80 MB ONNX archive, ~170 MB once
+  extracted) the first time a collection is used, into `~/.cache/chroma`. On a
+  machine that has never had network the memory tests fail — or hang on a slow
+  link — rather than reporting a missing dependency. After that first fetch the
+  suite runs offline.
+- **File descriptors.** Each ChromaDB collection holds several open files, and
+  the suite creates one per temp-directory fixture, so a stock `ulimit -n` of
+  256 or 1024 runs out partway through (EMFILE). It surfaces as
+  `Too many open files (os error 24)` — sometimes as an `OSError: [Errno 24]`,
+  sometimes as a Rust `PanicException` out of Chroma's bindings — in whichever
+  test happens to cross the limit, which is rarely the one at fault. Raise it
+  for the shell running the tests:
+
+  ```bash
+  ulimit -n 4096      # macOS defaults to 256; many Linux distros to 1024
+  python -m pytest -q
+  ```
 
 ---
 
