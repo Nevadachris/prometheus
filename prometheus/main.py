@@ -64,8 +64,15 @@ def _start_server(args: argparse.Namespace) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    primary = config.llm.resolve_primary()
+    background = config.llm.resolve_background()
+
     print(f"Starting Prometheus ({config.identity.name})...")
-    print(f"LLM Provider: {config.llm.provider} ({config.llm.model})")
+    print(f"Foreground mind: {primary.provider} ({primary.model}) "
+          f"@ {primary.base_url or 'provider default'}")
+    print(f"Background mind: {background.provider} ({background.model}) "
+          f"@ {background.base_url or 'provider default'}"
+          f"{'' if config.llm.has_distinct_background() else ' [inherited]'}")
     print(f"Server: http://{config.server.host}:{config.server.port}")
     print(f"WebSocket: ws://{config.server.host}:{config.server.port}/ws/consciousness")
     print("---")

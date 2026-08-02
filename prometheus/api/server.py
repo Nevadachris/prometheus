@@ -15,7 +15,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from prometheus.config import PrometheusConfig
+from prometheus.config import LLMConfig, PrometheusConfig
 from prometheus.core.consciousness import ConsciousnessLoop
 from prometheus.core.drives import DriveSystem
 from prometheus.core.emotions import EmotionSystem
@@ -47,6 +47,12 @@ class PrometheusApp:
         self.consciousness: ConsciousnessLoop | None = None
         self.event_bus: EventBus | None = None
         self.event_logger: EventLogger | None = None
+        self.llm: Any | None = None
+        # Resolved endpoints: the foreground mind runs on `primary`; the
+        # background mind (Phase 4) runs on `background`, which falls back to
+        # the primary endpoint when it isn't configured separately.
+        self.primary_llm_config = config.llm.resolve_primary()
+        self.background_llm_config = config.llm.resolve_background()
         self.app = self._create_app()
 
     def _create_app(self) -> FastAPI:
@@ -93,10 +99,24 @@ class PrometheusApp:
         self.event_bus = EventBus(namespace="prometheus")
         self.event_logger = EventLogger(log_path=config.logging.event_log_path)
 
-        # LLM provider
-        llm = create_provider(config.llm)
-        if config.llm.prewarm:
-            await self._prewarm_llm(llm)
+        # LLM provider — the foreground mind's endpoint. The background mind's
+        # endpoint is resolved and reported here but not opened: nothing reads
+        # it until the background worker exists.
+        primary_cfg = self.primary_llm_config
+        background_cfg = self.background_llm_config
+        logger.info(
+            "[llm] primary provider=%s model=%s url=%s | background provider=%s "
+            "model=%s url=%s%s",
+            primary_cfg.provider, primary_cfg.model, primary_cfg.base_url or "default",
+            background_cfg.provider, background_cfg.model,
+            background_cfg.base_url or "default",
+            "" if config.llm.has_distinct_background() else " (inherited from primary)",
+        )
+
+        llm = self.llm = create_provider(primary_cfg)
+        await self._health_check_llm(llm, primary_cfg)
+        if primary_cfg.prewarm:
+            await self._prewarm_llm(llm, primary_cfg)
 
         # Memory systems
         episodic = EpisodicMemory(db_path=config.memory.episodic_db_path)
@@ -144,20 +164,64 @@ class PrometheusApp:
         await self.consciousness.start()
         logger.info("Prometheus is alive.")
 
-    async def _prewarm_llm(self, llm: Any) -> None:
-        """Issue a tiny generation so a local model loads into VRAM before the
+    async def _health_check_llm(self, llm: Any, endpoint: LLMConfig) -> None:
+        """Check a provider's configured endpoint, if it supports checking.
+
+        Never fatal: the inference host may be mid-restart, and ticks retry.
+        The result is logged and emitted as a `llm.health` event so a boot that
+        started against a dead endpoint is explicable after the fact.
+        """
+        health_check = getattr(llm, "health_check", None)
+        if health_check is None:
+            return
+
+        try:
+            result = await health_check()
+        except Exception as exc:  # noqa: BLE001 — a check must not stop the boot
+            logger.warning("LLM health check raised (continuing anyway)", exc_info=True)
+            result = {
+                "endpoint": endpoint.role, "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+        if self.event_logger:
+            await self.event_logger.log(
+                event_type="llm.health",
+                data={"provider": endpoint.provider, "model": endpoint.model, **result},
+                outcome="ok" if result.get("ok") else "failed",
+            )
+
+    async def _prewarm_llm(self, llm: Any, endpoint: LLMConfig) -> None:
+        """Issue a tiny generation so the model loads into VRAM before the
         first real tick (which would otherwise risk a cold-load timeout)."""
         from prometheus.llm.base import Message, MessageRole
 
-        try:
-            logger.info("Pre-warming LLM (%s)...", self.config.llm.model)
-            await llm.generate(
-                [Message(role=MessageRole.USER, content="ping")],
-                max_tokens=1,
+        logger.info("Pre-warming LLM (%s)...", endpoint.model)
+        prewarm = getattr(llm, "prewarm", None)
+        if prewarm is not None:
+            ok = await prewarm()
+        else:
+            ok = True
+            try:
+                await llm.generate(
+                    [Message(role=MessageRole.USER, content="ping")],
+                    max_tokens=1,
+                )
+                logger.info("LLM pre-warm complete.")
+            except Exception:
+                ok = False
+                logger.warning("LLM pre-warm failed (continuing anyway)", exc_info=True)
+
+        if self.event_logger:
+            await self.event_logger.log(
+                event_type="llm.prewarm",
+                data={
+                    "endpoint": endpoint.role,
+                    "provider": endpoint.provider,
+                    "model": endpoint.model,
+                },
+                outcome="ok" if ok else "failed",
             )
-            logger.info("LLM pre-warm complete.")
-        except Exception:
-            logger.warning("LLM pre-warm failed (continuing anyway)", exc_info=True)
 
     async def _shutdown(self) -> None:
         """Stop the consciousness loop and clean up."""
@@ -165,6 +229,15 @@ class PrometheusApp:
 
         if self.consciousness:
             await self.consciousness.stop()
+
+        # Release the connection to the inference host. Never fatal: shutdown
+        # must finish even if the endpoint is already gone.
+        if self.llm:
+            try:
+                await self.llm.close()
+            except Exception:
+                logger.warning("Closing the LLM provider failed", exc_info=True)
+            self.llm = None
 
         if self.event_logger:
             await self.event_logger.close()

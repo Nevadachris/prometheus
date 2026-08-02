@@ -3,25 +3,58 @@
 # Environment variables can be referenced with ${VAR_NAME} syntax.
 
 # ─── LLM Provider ───────────────────────────────────────────────────────────
-# This deployment runs a LOCAL model via Ollama (free, uncapped inference).
+# Inference is REMOTE and self-hosted: two independent single-GPU vLLM servers
+# (2x RTX 4090) exposing an OpenAI-compatible API, reached over Tailscale. Never
+# tensor-parallel across the two GPUs — no NVLink, TP=2 measures ~20 tok/s vs
+# ~113 single-GPU. The architecture assumes two independent endpoints:
+#
+#   primary    = foreground mind (GPU 0) — thoughts, decisions, chat
+#   background = background mind (GPU 1) — dreams, consolidation, reflection
+#
+# CONTAINMENT: these two base URLs are the entity's ONLY remote reach. The
+# provider does no discovery and no probing — it talks to exactly what is
+# configured here and nothing else.
+#
+# Fields set directly under `llm:` are shared defaults; each endpoint block
+# overrides only what it names. `background` unset = the background mind shares
+# the primary endpoint.
 llm:
-  # Provider: anthropic | openai | openrouter | ollama
-  provider: "ollama"
-  model: "qwen3-coder:30b"           # exact tag from `ollama list`
-  base_url: "http://localhost:11434"
-  api_key: ""                         # unused by Ollama
+  # Provider: vllm | ollama | anthropic | openai | openrouter
+  provider: "vllm"
+  api_key: "${VLLM_API_KEY}"          # sent as `Authorization: Bearer ...`
+                                      # (vLLM served with --api-key)
 
-  # Generation settings
+  # Generation settings (shared by both endpoints unless overridden)
   temperature: 0.8                    # used for thoughts / chat
   max_tokens: 4096
-  timeout: 300.0                      # local 30B cold-load + long generations need headroom
-
-  # Local-model robustness knobs (ignored by cloud providers)
-  num_ctx: 32768                      # context window — prevents silent prompt truncation
-  keep_alive: "30m"                   # keep the model resident between sparse ticks
+  timeout: 300.0                      # 30B cold-load + long generations need headroom
   decision_temperature: 0.2           # low temp for structured decisions (reliable JSON)
-  prewarm: true                       # load the model at startup so the first tick doesn't time out
+  prewarm: true                       # one-token generation at startup so the first
+                                      # tick doesn't pay for a cold load
 
+  primary:
+    base_url: "http://100.x.x.x:8000/v1"   # Tailscale IP of the inference host, GPU 0
+    model: "Qwen/Qwen3-Coder-30B-A3B-Instruct"   # exactly as `--served-model-name`
+
+  background:
+    base_url: "http://100.x.x.x:8001/v1"   # same host, GPU 1, second vLLM process
+    model: "Qwen/Qwen3-30B-A3B-Instruct"
+    temperature: 0.9                       # the default-mode network runs looser
+
+  # Extra sampler knobs passed straight through in the request body. Anything
+  # vLLM accepts and the fields above don't cover goes here.
+  # extra_params:
+  #   top_p: 0.9
+  #   top_k: 40
+  #   repetition_penalty: 1.05
+
+  # ── Local single-machine alternative (Ollama) ──
+  # provider: "ollama"
+  # model: "qwen3-coder:30b"          # exact tag from `ollama list`
+  # base_url: "http://localhost:11434"
+  # num_ctx: 32768                    # context window — prevents silent prompt truncation
+  # keep_alive: "30m"                 # keep the model resident between sparse ticks
+  #
   # ── Cloud alternatives (swap provider/model/api_key) ──
   # provider: "anthropic"
   # model: "claude-opus-4-20250514"   # opus for quality, claude-sonnet-4-20250514 for cost
@@ -106,9 +139,10 @@ memory:
 
 # ─── Consciousness Loop ─────────────────────────────────────────────────────
 consciousness:
-  base_tick_rate: 5.0        # Seconds between ticks (at baseline arousal)
-  min_tick_rate: 1.0         # Fastest tick rate (high arousal)
-  max_tick_rate: 30.0        # Slowest tick rate (resting)
+  base_tick_rate: 5.0        # NOT currently read — the loop interpolates between
+                             # min and max by arousal (see docs/DECISIONS.md)
+  min_tick_rate: 1.0         # Fastest tick rate (high arousal / messages waiting)
+  max_tick_rate: 30.0        # Slowest tick rate (resting) — the effective idle cadence
   llm_call_threshold: 0.5   # Drive level that triggers LLM thinking
 
 # ─── Identity ───────────────────────────────────────────────────────────────

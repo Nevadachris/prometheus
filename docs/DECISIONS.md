@@ -286,3 +286,138 @@ of contemplation loops. Retrieval follows the same honesty rule: with no
 active goal and no new messages, `_remember` skips the query entirely —
 embedding similarity against telemetry was noise, and no memories is more
 truthful than wrong memories.
+
+---
+
+## Phase 3 — vLLM provider (remote, two endpoints)
+
+### `llm.primary` / `llm.background` are overlays on the `llm` block, not replacements
+
+The spec says config "gains `llm.primary` and `llm.background` blocks (each with
+provider, base_url, model, params)". The shape I chose keeps `llm` itself a
+valid endpoint and treats the two named blocks as overlays: fields set at the
+top of `llm` are shared defaults, each block overrides only the fields it
+actually names (detected via pydantic's `model_fields_set`, so a block's own
+defaults never masquerade as operator intent), and `background` unset means the
+background mind shares the primary endpoint. Three reasons. First, the api_key,
+timeout, temperature and decision_temperature are genuinely shared in the real
+deployment — two vLLM processes on one host behind one key — and duplicating
+them per block invites the classic drift bug where one endpoint keeps an old
+timeout. Second, every existing config file, test and call site that reads a
+flat `llm` block keeps working unchanged, so this is additive rather than a
+migration. Third, `llm.primary.background` is meaningless, so a validator
+rejects endpoint blocks that themselves declare endpoints instead of ignoring
+them silently. Consumers must call `resolve_primary()` / `resolve_background()`
+rather than reading `config.llm.base_url`; the two in-tree readers of raw
+`config.llm` fields (`ConsciousnessLoop`'s decision temperature and the CLI
+banner) were converted, since either would otherwise silently ignore a
+per-endpoint override.
+
+### Phase 3 resolves the background endpoint but does not open it
+
+`PrometheusApp` resolves both endpoints, logs both at startup, and stores them
+as `primary_llm_config` / `background_llm_config` — but it only constructs a
+provider for the primary. The background mind is Phase 4's subsystem and owns
+that provider's lifecycle (creation, cadence, `close()`); creating an httpx
+client here that nothing reads and nobody closes would be new dead wiring in a
+repo whose whole problem was dead wiring, and prewarming a GPU for a subsystem
+that does not exist yet is worse than useless. What Phase 4 inherits is the
+resolved config and a provider whose `health_check()` / `prewarm()` it can call
+on its own endpoint with one line each.
+
+### `guided_json` rejection latches off for the run; a parse failure does not
+
+The two-tier structured path mirrors Ollama's, but a remote OpenAI-compatible
+server fails differently from a local one: if the build has no guided-decoding
+backend (or renamed the field, as vLLM has done across versions), tier 1 fails
+with a 4xx on *every* decision, forever. So a 4xx specifically latches
+`_guided_json_supported` off for the process lifetime and subsequent decisions
+go straight to `response_format=json_object` — one wasted round trip per run
+instead of one per think-tick, which on a 30B model is the difference between a
+diagnostic and a tax. A parse failure or a 5xx does NOT latch: a single
+malformed generation is not evidence about the server's capabilities, and
+latching on it would silently downgrade the entity's best decoding path for the
+rest of the night. Both paths are recorded in `last_structured_path` and on the
+per-call INFO line (`path=guided_json` / `path=json_object_fallback`), which is
+this subsystem's `parse_path` analogue.
+
+### Empty content is recovered from `tool_calls` and `reasoning_content`
+
+A vLLM server with a tool parser returns `content: ""` plus `tool_calls`, and
+one with a reasoning parser can return `content: null` plus `reasoning_content`.
+Both would read to the loop as "the entity said nothing", which is exactly the
+silent-passivity failure mode this architecture keeps guarding against. The
+provider serializes tool calls into the content (copying the Ollama provider, so
+the loop's existing tool-intent detection sees them) and falls back to
+`reasoning_content` when that is all the model produced. Order matters: real
+content wins, then tool calls, then reasoning — the least-processed signal the
+model actually emitted.
+
+### A failed health check is loud, logged, and non-fatal
+
+`health_check()` GETs `<base_url>/models` — the configured URL only, with the
+same retry policy as generation, so a vLLM still loading weights gets ~17s of
+grace — and never raises. If the endpoint is down, or up but not serving the
+configured model, the boot continues with an ERROR/WARNING line and an
+`llm.health` JSONL event carrying the outcome. Refusing to boot would be the
+tidier engineering choice and the wrong one for this entity: the loop retries
+every tick, the operator may simply be mid-restart on the inference host, and a
+process that refuses to wake up cannot snapshot, cannot be inspected through the
+API, and loses continuity. The same reasoning that made snapshot failures
+non-fatal in Phase 1 applies here. `llm.prewarm` is emitted the same way, so
+`prometheus analyze` can later separate "the run started cold" from "the run
+started against a dead endpoint".
+
+### Containment is enforced by construction and asserted by a test
+
+The provider has exactly one host: the configured `base_url`, normalized to the
+API root. There is no discovery, no probing, no secondary URL and no
+health-check target other than the configured one — and because "don't add a
+URL" is a rule a future session can violate by accident, `test_vllm.py` parses
+the module's AST and asserts that no string literal outside docstrings contains
+a URL other than the localhost default. `TestContainment` additionally asserts
+that every request made across generate / structured / health / prewarm lands on
+the configured base URL. The API key travels as a bearer header, matching vLLM's
+`--api-key`, so credentials never appear in a URL or a log line.
+
+### The example config now documents the two-endpoint vLLM deployment
+
+`config.example.yaml` previously presented local Ollama as the deployment.
+Phase 3 exists to make the remote two-endpoint vLLM topology real and Phase 4
+requires it, so the example now leads with `provider: vllm` plus `primary`
+(GPU 0, foreground) and `background` (GPU 1, background mind) blocks, with the
+full Ollama and cloud configurations retained immediately below as commented
+alternatives. Nothing was deleted. The URLs are placeholders in the same style
+as the existing `vm.ssh_host` placeholder, because a config carrying a real
+tailnet address does not belong in a public repo; a test asserts the example
+still parses and still resolves two distinct endpoints, so the documentation
+cannot silently drift from the code.
+
+### Found dead: `consciousness.base_tick_rate` is documented but never read
+
+Beyond the baseline audit: `_calculate_tick_rate` interpolates purely between
+`min_tick_rate` and `max_tick_rate` by arousal; `base_tick_rate` has no reader
+anywhere in the code, so "5.0 seconds between ticks" is documentation of
+something that does not happen (at low arousal the loop actually ticks closer to
+`max_tick_rate`). I did not wire it. Per the engineering norms this is the
+"raise it rather than silently expand scope" case: the tick rate is a measured
+mechanism, Phase 6's observation framework explicitly warns that temporal
+findings are tick-rate coupled, and changing the cadence curve during a build
+phase about LLM providers would invalidate cross-run comparisons for a reason
+unrelated to the phase. What I did do is make the documentation honest — the
+config docstring and `config.example.yaml` now say the field is not read and
+which fields actually set the cadence — so nobody tunes a knob that does
+nothing. Wiring it deliberately (anchoring the interpolation at baseline
+arousal) is a good candidate for a later phase that is allowed to move
+behaviour.
+
+### Bug fixed in passing: the LLM provider was never closed on shutdown
+
+`PrometheusApp._startup` created a provider and dropped the reference;
+`_shutdown` stopped the loop and closed the event logger but never called
+`provider.close()`, leaking the httpx client. Harmless with a local Ollama
+socket, less so now that the client holds keep-alive connections to a remote
+inference host across Tailscale. The app now keeps the provider on `self.llm`
+and closes it after the loop stops, guarded so a dead endpoint cannot break
+shutdown. Fixed in place per the engineering norms, covered by the end-to-end
+startup test.
