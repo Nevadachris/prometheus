@@ -236,3 +236,64 @@ class TestOllamaProvider:
         config = LLMConfig(provider="ollama", model="test", base_url="http://myhost:1234")
         provider = OllamaProvider(config)
         assert provider.base_url == "http://myhost:1234"
+
+    @pytest.mark.asyncio
+    async def test_generate_includes_num_ctx_and_keep_alive(self) -> None:
+        config = LLMConfig(
+            provider="ollama", model="llama-test", num_ctx=32768, keep_alive="30m",
+        )
+        provider = OllamaProvider(config)
+        provider.client = AsyncMock()
+        provider.client.post = AsyncMock(return_value=_mock_response(
+            200, {"message": {"content": "ok"}, "model": "llama-test"},
+        ))
+
+        await provider.generate([Message(role=MessageRole.USER, content="Hi")])
+
+        payload = provider.client.post.call_args.kwargs["json"]
+        assert payload["options"]["num_ctx"] == 32768
+        assert payload["keep_alive"] == "30m"
+
+    @pytest.mark.asyncio
+    async def test_generate_structured_uses_schema_format(
+        self, provider: OllamaProvider,
+    ) -> None:
+        provider.client = AsyncMock()
+        provider.client.post = AsyncMock(return_value=_mock_response(
+            200, {"message": {"content": '{"action_type": "wait", "reasoning": "ok"}'},
+                  "model": "llama-test"},
+        ))
+
+        schema = {"type": "object", "properties": {"action_type": {"type": "string"}}}
+        result = await provider.generate_structured([Message(role=MessageRole.USER, content="Hi")], schema)
+
+        # Grammar-constrained decoding: the JSON schema is passed as `format`.
+        payload = provider.client.post.call_args.kwargs["json"]
+        assert payload["format"] == schema
+        assert result["action_type"] == "wait"
+
+    @pytest.mark.asyncio
+    async def test_post_retries_on_5xx_then_succeeds(self, provider: OllamaProvider) -> None:
+        ok = _mock_response(200, {"message": {"content": "recovered"}, "model": "llama-test"})
+        err = _mock_response(503, {"error": "loading model"})
+        provider.client = AsyncMock()
+        provider.client.post = AsyncMock(side_effect=[err, ok])
+
+        # Patch sleep so the retry backoff doesn't actually wait.
+        with patch("prometheus.llm.ollama.asyncio.sleep", new=AsyncMock()):
+            result = await provider.generate([Message(role=MessageRole.USER, content="Hi")])
+
+        assert result.content == "recovered"
+        assert provider.client.post.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_generate_recovers_native_tool_calls(self, provider: OllamaProvider) -> None:
+        # Some models return tool calls in a separate field with empty content.
+        provider.client = AsyncMock()
+        provider.client.post = AsyncMock(return_value=_mock_response(
+            200, {"message": {"content": "", "tool_calls": [{"function": {"name": "shell"}}]},
+                  "model": "llama-test"},
+        ))
+
+        result = await provider.generate([Message(role=MessageRole.USER, content="Hi")])
+        assert "tool_calls" in result.content

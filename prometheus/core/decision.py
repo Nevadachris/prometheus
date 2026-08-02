@@ -42,6 +42,44 @@ class Decision(BaseModel):
     confidence: float = 0.5
     drives_addressed: list[str] = Field(default_factory=list)
     timestamp: float = Field(default_factory=time.time)
+    # Diagnostics: how this decision was produced and the raw model output that
+    # backed it. Surfaced in per-tick logs so overnight runs are diagnosable.
+    parse_path: str = ""
+    raw_output: str = ""
+
+
+def _extract_json_object(text: str) -> str | None:
+    """Extract the first balanced ``{...}`` JSON object from text.
+
+    Unlike a flat regex, this respects nested braces (so a decision containing a
+    nested ``tool_args`` object is captured intact) and ignores braces inside
+    string literals. Returns the substring or None if no balanced object found.
+    """
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+    return None
 
 
 # Required parameters for each known tool
@@ -100,9 +138,17 @@ class DecisionEngine:
         "required": ["action_type", "reasoning"],
     }
 
-    def __init__(self, llm: LLMProvider, prompt_builder: PromptBuilder | None = None) -> None:
+    def __init__(
+        self,
+        llm: LLMProvider,
+        prompt_builder: PromptBuilder | None = None,
+        decision_temperature: float | None = None,
+    ) -> None:
         self._llm = llm
         self._prompt_builder = prompt_builder or PromptBuilder()
+        # Low temperature for the structured decision call improves JSON
+        # reliability. None falls back to the provider's configured temperature.
+        self._decision_temperature = decision_temperature
 
     async def decide(
         self,
@@ -130,18 +176,39 @@ class DecisionEngine:
             result = await self._llm.generate_structured(
                 messages,
                 schema=self.DECISION_SCHEMA,
+                temperature=self._decision_temperature,
             )
             decision = self._parse_decision(result, available_tools, active_drives)
-        except Exception:
-            # If structured generation fails, try regular generation and parse
-            response = await self._llm.generate(messages)
+            decision.parse_path = "structured"
+            try:
+                decision.raw_output = json.dumps(result)[:2000]
+            except (TypeError, ValueError):
+                decision.raw_output = str(result)[:2000]
+        except Exception as exc:
+            # If structured generation fails, try regular generation and parse.
+            # This path is the one that can silently make the entity passive, so
+            # it is logged loudly and recorded for diagnosis.
+            logger.warning(
+                "Structured decision failed (%s); falling back to freeform parse", exc,
+            )
+            response = await self._llm.generate(
+                messages, temperature=self._decision_temperature,
+            )
             decision = self._parse_freeform_decision(
                 response.content, available_tools, active_drives,
             )
+            decision.parse_path = "fallback_freeform"
+            decision.raw_output = (response.content or "")[:2000]
 
-        # Validate and fix tool args before returning
+        # Validate and fix tool args before returning, preserving diagnostics and
+        # flagging when missing params forced a downgrade to WAIT.
         if decision.action_type == ActionType.TOOL_USE and decision.tool_name:
-            decision = self._validate_tool_args(decision, available_tools)
+            pp, ro = decision.parse_path, decision.raw_output
+            validated = self._validate_tool_args(decision, available_tools)
+            downgraded = validated.action_type != decision.action_type
+            validated.parse_path = (pp or "") + ("+arg_downgrade_wait" if downgraded else "")
+            validated.raw_output = validated.raw_output or ro
+            decision = validated
 
         return decision
 
@@ -267,6 +334,58 @@ class DecisionEngine:
         decision.tool_args = filled_args
         return decision
 
+    @staticmethod
+    def _normalize_tool_call_shape(result: dict[str, Any]) -> dict[str, Any]:
+        """Normalize native tool-call shapes into the app's decision contract.
+
+        Local models tuned for tool use (e.g. Qwen3-Coder) emit tool calls as
+        ``{"name": ..., "arguments": {...}}`` or wrapped in a ``tool_calls``
+        array, rather than the app's ``{"action_type", "tool_name", "tool_args"}``.
+        Without this, such a response would mis-parse to WAIT. Already-correct
+        shapes pass through unchanged.
+        """
+        if not isinstance(result, dict):
+            return {}
+        if "action_type" in result:
+            return result
+
+        def _coerce_args(value: Any) -> dict[str, Any]:
+            if isinstance(value, dict):
+                return value
+            if isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                    return parsed if isinstance(parsed, dict) else {}
+                except (json.JSONDecodeError, ValueError):
+                    return {}
+            return {}
+
+        # Wrapped form: {"tool_calls": [{"function": {"name", "arguments"}}]}
+        tool_calls = result.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            call = tool_calls[0] or {}
+            fn = call.get("function", call) if isinstance(call, dict) else {}
+            name = fn.get("name") if isinstance(fn, dict) else None
+            if name:
+                return {
+                    "action_type": ActionType.TOOL_USE,
+                    "tool_name": name,
+                    "tool_args": _coerce_args(fn.get("arguments") or fn.get("parameters")),
+                    "reasoning": result.get("reasoning", "native tool call"),
+                }
+
+        # Flat form: {"name": ..., "arguments"/"parameters": {...}}
+        name = result.get("name")
+        if name:
+            return {
+                "action_type": ActionType.TOOL_USE,
+                "tool_name": name,
+                "tool_args": _coerce_args(result.get("arguments") or result.get("parameters")),
+                "reasoning": result.get("reasoning", "native tool call"),
+            }
+
+        return result
+
     def _parse_decision(
         self,
         result: dict[str, Any],
@@ -283,6 +402,7 @@ class DecisionEngine:
         Returns:
             Validated Decision.
         """
+        result = self._normalize_tool_call_shape(result)
         action_type = result.get("action_type", ActionType.WAIT)
         tool_name = result.get("tool_name")
         tool_args = result.get("tool_args", {})
@@ -336,13 +456,18 @@ class DecisionEngine:
         """
         text_lower = text.lower()
 
-        # Try to extract structured JSON from the text
-        json_match = re.search(r'\{[^{}]*"action_type"[^{}]*\}', text, re.DOTALL)
-        if json_match:
+        # Try to extract a balanced JSON object from the text. This handles a
+        # nested tool_args object (which the old flat regex could not) and also
+        # native {"name", "arguments"} / {"tool_calls": [...]} shapes via
+        # _normalize_tool_call_shape — preventing a silent fall-through to WAIT.
+        json_str = _extract_json_object(text)
+        if json_str:
             try:
-                parsed = json.loads(json_match.group())
-                return self._parse_decision(parsed, available_tools, active_drives)
-            except (json.JSONDecodeError, KeyError):
+                parsed = json.loads(json_str)
+                normalized = self._normalize_tool_call_shape(parsed)
+                if "action_type" in normalized or "tool_name" in normalized:
+                    return self._parse_decision(normalized, available_tools, active_drives)
+            except (json.JSONDecodeError, KeyError, TypeError):
                 pass
 
         # Check for tool mentions and try to extract args

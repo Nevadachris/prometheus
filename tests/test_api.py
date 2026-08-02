@@ -22,6 +22,27 @@ from prometheus.memory.semantic import SemanticMemory
 from prometheus.tools.registry import ToolRegistry
 
 
+def _collect_paths(routes: Any, prefix: str = "") -> list[str]:
+    """Collect route paths, recursing into included routers.
+
+    FastAPI >= 0.138 wraps `include_router` results in an `_IncludedRouter`
+    object that has neither `.path` nor `.routes` directly: it exposes the
+    underlying router via `original_router` and carries the mount prefix on
+    `include_context.prefix`. This walks both the legacy (flattened) and new
+    (nested) shapes so the assertions are version-independent.
+    """
+    paths: list[str] = []
+    for route in routes:
+        path = getattr(route, "path", None)
+        if path is not None:
+            paths.append(prefix + path)
+        original = getattr(route, "original_router", None)
+        if original is not None and getattr(original, "routes", None):
+            sub_prefix = getattr(getattr(route, "include_context", None), "prefix", "")
+            paths.extend(_collect_paths(original.routes, prefix + (sub_prefix or "")))
+    return paths
+
+
 # ── Mock LLM Provider ────────────────────────────────────────────────────────
 
 
@@ -116,14 +137,14 @@ class TestCreateApp:
 
     def test_app_has_routes(self, config: PrometheusConfig) -> None:
         app = create_app(config)
-        paths = [route.path for route in app.routes]
+        paths = _collect_paths(app.routes)
         assert "/api/health" in paths
         assert "/api/state" in paths
         assert "/api/chat" in paths
 
     def test_app_has_websocket(self, config: PrometheusConfig) -> None:
         app = create_app(config)
-        paths = [route.path for route in app.routes]
+        paths = _collect_paths(app.routes)
         assert "/ws/consciousness" in paths
 
 

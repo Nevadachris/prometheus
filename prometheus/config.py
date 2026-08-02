@@ -39,6 +39,25 @@ class LLMConfig(BaseModel):
     max_tokens: int = 4096
     timeout: float = 30.0
 
+    # Local-model (Ollama) robustness knobs. Ignored by cloud providers that
+    # don't use them, so they're safe to leave set when switching providers.
+    num_ctx: int | None = None
+    """Context window size (Ollama `num_ctx`). Prevents silent prompt truncation
+    of the large injected cognitive state. None lets the model's Modelfile default
+    apply (often only 2k-4k)."""
+
+    keep_alive: str | None = None
+    """How long Ollama keeps the model resident between requests (e.g. "30m").
+    Avoids cold-reloads between sparse ticks. None uses Ollama's default."""
+
+    decision_temperature: float | None = None
+    """Temperature override for the structured decision call only. A low value
+    (e.g. 0.2) makes decision JSON more reliable. None falls back to `temperature`."""
+
+    prewarm: bool = False
+    """Issue a tiny generation at startup to load the model into VRAM, so the
+    first real tick doesn't time out on a cold load."""
+
 
 class DriveConfig(BaseModel):
     """Configuration for a single drive."""
