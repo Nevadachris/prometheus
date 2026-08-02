@@ -293,6 +293,100 @@ class GoalsConfig(BaseModel):
     competence drive is active — high competence deepens rather than wanders."""
 
 
+class BackgroundConfig(BaseModel):
+    """The background mind — a default-mode network on its own cadence.
+
+    A separate asyncio task with its own LLM handle that dreams, consolidates
+    episodes into the knowledge graph, reflects on identity, and compresses old
+    memories. It never touches tools, shell, or the network beyond its own
+    inference endpoint: it is a mind, not an agent.
+
+    Cadence knobs are counted in background *cycles*, not consciousness ticks —
+    the background mind runs on wall-clock time so its work never couples to
+    how fast the foreground happens to be thinking.
+    """
+
+    enabled: bool = True
+    """Whether the background mind runs at all. False leaves the foreground
+    loop completely unchanged."""
+
+    cycle_interval: float = 180.0
+    """Seconds between background cycles."""
+
+    start_delay: float = 30.0
+    """Seconds to wait after boot before the first cycle, so the entity has
+    lived a little before its background mind starts interpreting it."""
+
+    dream_every_cycles: int = 2
+    """Compose a dream every N cycles (0 disables scheduled dreams; a high rest
+    drive can still request one)."""
+
+    consolidate_every_cycles: int = 3
+    """Extract concepts/relations into the knowledge graph every N cycles."""
+
+    identity_every_cycles: int = 8
+    """Reflect on identity every M cycles — the plan's slowest, most
+    consequential background rhythm."""
+
+    summarize_every_cycles: int = 12
+    """Compress old episodes into summary episodes every N cycles."""
+
+    dream_source_episodes: int = 20
+    """How many recent episodes a dream draws from."""
+
+    dream_importance: float = 0.4
+    """Importance of a stored dream episode — low-moderate, so dreams are
+    retrievable without outranking lived experience."""
+
+    consolidation_episodes: int = 20
+    """Recent episodes fed to one semantic-consolidation pass."""
+
+    max_concepts_per_cycle: int = 10
+    """Cap on concepts written per consolidation pass."""
+
+    max_relations_per_cycle: int = 12
+    """Cap on relations written per consolidation pass."""
+
+    knowledge_facts_in_prompt: int = 5
+    """Graph facts surfaced in the foreground prompt's knowledge section. 0
+    disables the read path (which would re-orphan semantic memory)."""
+
+    knowledge_concepts_in_prompt: int = 6
+    """Concepts surfaced alongside those facts."""
+
+    identity_episodes: int = 30
+    """Recent episodes analyzed by one identity-reflection pass."""
+
+    max_trait_drift: float = 0.02
+    """Hard cap on how far one reflection pass may drift a single Big Five
+    trait. Identity changes over weeks, not in one pass."""
+
+    max_interests_per_pass: int = 2
+    """Cap on interests added per reflection pass."""
+
+    max_values_per_pass: int = 1
+    """Cap on values added per reflection pass — values should be rarer and
+    heavier than interests."""
+
+    summary_age_seconds: float = 3600.0
+    """Only episodes older than this are candidates for compression."""
+
+    summary_min_episodes: int = 30
+    """Minimum eligible old episodes before a summary pass runs at all."""
+
+    summary_batch_size: int = 20
+    """Episodes compressed into one summary episode."""
+
+    summary_importance: float = 0.55
+    """Importance of a summary episode — above a dream, since it stands in for
+    many real experiences."""
+
+    delete_compressed_episodes: bool = True
+    """Delete the originals a summary replaces (that is what keeps retrieval
+    sharp). Their full content is recorded in the `background.summary` event
+    first, so the JSONL log remains the forensic record."""
+
+
 class PersistenceConfig(BaseModel):
     """Self-state persistence configuration.
 
@@ -370,6 +464,7 @@ class PrometheusConfig(BaseModel):
     consciousness: ConsciousnessConfig = Field(default_factory=ConsciousnessConfig)
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
     goals: GoalsConfig = Field(default_factory=GoalsConfig)
+    background: BackgroundConfig = Field(default_factory=BackgroundConfig)
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

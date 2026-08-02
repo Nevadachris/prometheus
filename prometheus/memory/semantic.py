@@ -6,12 +6,32 @@ Supports querying by concept, relation type, and traversal.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+# Words too short or too generic to be worth matching a concept name against.
+_MIN_QUERY_WORD_LEN = 4
+_QUERY_STOP_WORDS: frozenset[str] = frozenset({
+    "about", "into", "with", "from", "that", "this", "these", "those", "what",
+    "when", "where", "which", "will", "would", "could", "should", "have",
+    "been", "being", "than", "then", "them", "they", "your", "yours", "some",
+    "more", "most", "much", "very", "just", "also", "there", "their", "want",
+    "make", "made", "does", "done", "each", "such", "only", "over", "under",
+})
+
+
+def _content_words(text: str) -> list[str]:
+    """Lowercased words from free text that are worth a graph lookup."""
+    words = re.findall(r"[a-zA-Z][a-zA-Z_'-]*", text.lower())
+    return [
+        w for w in words
+        if len(w) >= _MIN_QUERY_WORD_LEN and w not in _QUERY_STOP_WORDS
+    ]
 
 
 class Concept(BaseModel):
@@ -49,7 +69,12 @@ class SemanticMemory:
     def __init__(self, db_path: str = "data/semantic.db") -> None:
         self._db_path = db_path
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(db_path)
+        # check_same_thread=False, for the same reason the goal store does it:
+        # the background mind owns all writes on the event-loop thread, but API
+        # handlers (and their test clients) read from a worker thread.
+        # sqlite3's default serialized mode covers that. Without this, every
+        # read of the knowledge graph through the API raises ProgrammingError.
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
@@ -242,6 +267,74 @@ class SemanticMemory:
             ).fetchall()
 
         return [dict(row) for row in rows]
+
+    async def recall_for_query(
+        self,
+        query: str,
+        concept_limit: int = 6,
+        fact_limit: int = 5,
+    ) -> dict[str, Any]:
+        """Surface graph knowledge relevant to a free-text query.
+
+        This is the read path the knowledge graph never had. The background
+        mind writes concepts and relations; this pulls the ones that bear on
+        whatever the entity is currently pursuing back into the foreground
+        prompt. A write path without a read path is how this subsystem died the
+        first time.
+
+        Matching is substring-per-content-word rather than whole-query LIKE:
+        goal text is a sentence, concept names are one or two words, so a
+        single LIKE over the full query would never match anything.
+
+        Args:
+            query: Free text — typically the active goal's title, description
+                and open questions.
+            concept_limit: Maximum concepts to return.
+            fact_limit: Maximum relation facts to return.
+
+        Returns:
+            Dict with "concepts" (list of concept dicts) and "facts" (list of
+            {subject, predicate, object, confidence}), both possibly empty.
+        """
+        empty: dict[str, Any] = {"concepts": [], "facts": []}
+        if not query.strip() or concept_limit <= 0:
+            return empty
+
+        words = set(_content_words(query))
+        if not words:
+            return empty
+
+        # Rank matched concepts by how often they've been recalled, then by
+        # confidence — the graph's own signal of what matters.
+        seen: dict[str, dict[str, Any]] = {}
+        for word in sorted(words):
+            rows = self._conn.execute(
+                """SELECT * FROM concepts WHERE name LIKE ?
+                   ORDER BY access_count DESC, confidence DESC LIMIT ?""",
+                (f"%{word}%", concept_limit),
+            ).fetchall()
+            for row in rows:
+                concept = dict(row)
+                seen.setdefault(concept["name"], concept)
+
+        concepts = sorted(
+            seen.values(),
+            key=lambda c: (c.get("access_count", 0), c.get("confidence", 0.0)),
+            reverse=True,
+        )[:concept_limit]
+        if not concepts or fact_limit <= 0:
+            return {"concepts": concepts, "facts": []}
+
+        names = [c["name"] for c in concepts]
+        placeholders = ",".join("?" for _ in names)
+        rows = self._conn.execute(
+            f"""SELECT subject, predicate, object, confidence FROM relations
+                WHERE subject IN ({placeholders}) OR object IN ({placeholders})
+                ORDER BY confidence DESC LIMIT ?""",
+            (*names, *names, fact_limit),
+        ).fetchall()
+
+        return {"concepts": concepts, "facts": [dict(row) for row in rows]}
 
     async def remove_concept(self, name: str) -> bool:
         """Remove a concept and all its relations.

@@ -18,6 +18,9 @@ class CognitiveContext(dict):
         active_goal: dict | None — the selected goal shaping this tick
             (title, description, open_questions, next_actions, artifacts,
             ticks_invested, recent_valence, expression_hint)
+        knowledge: dict | None — semantic-memory facts relevant to the active
+            goal ({"concepts": [...], "facts": [...]}), written by the
+            background mind's consolidation pass
     """
 
     pass
@@ -45,6 +48,7 @@ class PromptBuilder:
         sections = [
             self._build_identity_section(identity),
             self._build_goal_section(context.get("active_goal")),
+            self._build_knowledge_section(context.get("knowledge")),
             self._build_emotional_section(context.get("emotions", {})),
             self._build_drives_section(context.get("drives", {})),
             self._build_memory_section(
@@ -302,6 +306,60 @@ class PromptBuilder:
                 "up your progress on this goal."
             )
 
+        return "\n".join(parts)
+
+    def _build_knowledge_section(self, knowledge: dict[str, Any] | None) -> str:
+        """Build the knowledge-graph section of the system prompt.
+
+        This is the read half of semantic memory. The background mind's
+        consolidation pass distills experience into concepts and relations;
+        this surfaces the ones relevant to the active goal back into the
+        foreground prompt, so what the entity learned last night shapes what it
+        does today. Without this section the knowledge graph is write-only —
+        which is exactly how the subsystem died the first time.
+        """
+        if not knowledge:
+            return ""
+
+        concepts = knowledge.get("concepts") or []
+        facts = knowledge.get("facts") or []
+        if not concepts and not facts:
+            return ""
+
+        parts = ["## What You Know About This"]
+
+        if concepts:
+            names = []
+            for concept in concepts[:8]:
+                name = concept.get("name") if isinstance(concept, dict) else str(concept)
+                if name:
+                    names.append(str(name))
+            if names:
+                parts.append(f"Concepts you have formed: {', '.join(names)}")
+
+        if facts:
+            lines = []
+            for fact in facts[:8]:
+                if not isinstance(fact, dict):
+                    continue
+                subject = fact.get("subject", "")
+                predicate = str(fact.get("predicate", "")).replace("_", " ")
+                obj = fact.get("object", "")
+                if not (subject and predicate and obj):
+                    continue
+                confidence = fact.get("confidence")
+                suffix = (
+                    f" (confidence {float(confidence):.1f})"
+                    if isinstance(confidence, (int, float)) else ""
+                )
+                lines.append(f"  - {subject} {predicate} {obj}{suffix}")
+            if lines:
+                parts.append(
+                    "Connections you have drawn:\n" + "\n".join(lines)
+                )
+
+        if len(parts) == 1:
+            return ""
         return "\n".join(parts)
 
     def _build_identity_section(self, identity: dict[str, Any]) -> str:

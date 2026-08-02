@@ -421,3 +421,229 @@ inference host across Tailscale. The app now keeps the provider on `self.llm`
 and closes it after the loop stops, guarded so a dead endpoint cannot break
 shutdown. Fixed in place per the engineering norms, covered by the end-to-end
 startup test.
+
+---
+
+## Phase 4 — The background mind
+
+### Phase 3 has not run, so `llm.background` lands here — with field-level inheritance
+
+> **Superseded at merge.** Phase 3 landed on main before this branch did, and
+> its endpoint design replaced the one described below — `BackgroundLLMConfig`
+> and `resolve_background_llm_config()` no longer exist. The reasoning is kept
+> because the requirement it defends still holds and Phase 3's design satisfies
+> it. See "Phase 4 reconciliation" at the end of this file.
+
+Phase 4's note says it consumes "Phase 3's provider config", but Phase 3 is
+still NOT STARTED: there is no `vllm` provider and no `llm.primary` /
+`llm.background` split. The background mind cannot exist without a second LLM
+handle, so this phase adds the smaller half of that config — `llm.background` —
+and leaves the provider itself to Phase 3. Two deviations from the sketch, both
+deliberate. First, there is no `llm.primary` block: the existing `llm` block IS
+the primary, and inventing a synonym now would mean two names for one thing
+until Phase 3 reconciles them. Second, `llm.background` is an override model
+whose every field is optional and inherits from the primary rather than a full
+config block, because block-level fallback alone has a nasty failure mode: an
+operator who sets only `base_url` and `model` would silently get pydantic's
+DEFAULTS for temperature, timeout and `num_ctx` — a 30-second timeout and a 2k
+context on the endpoint doing the longest generations in the system. Field-level
+inheritance means a two-line background block does exactly what it looks like it
+does. `resolve_background_llm_config` collapses the two into one `LLMConfig`, so
+Phase 3 can add the `vllm` provider without touching any of this. When no
+background block is configured, the two minds share one provider object rather
+than opening two clients against the same endpoint.
+
+### The concatenation dream is kept as a fallback, not replaced
+
+The phase says to "replace the string-concatenation `_combine_memories` path"
+with an LLM call. I wired the LLM path in as the primary and kept
+`_combine_memories` as the fallback tier instead of deleting it, because
+constraint 3 says to wire dead subsystems up rather than remove them, and
+because every other LLM-dependent path in this codebase (decisions, goal
+spawning) has a two-tier defense for exactly the reason that applies here: a
+background endpoint that is down or returning garbage must degrade the dream,
+not eliminate dreaming. Which path produced a given dream is recorded forever in
+`Dream.origin` (`llm_composed` / `concatenation_fallback`) — the dream-layer
+analogue of a decision's `parse_path` — so a run's logs can report what fraction
+of its dreams were real compositions, and `origin` never silently averages the
+two together.
+
+### The rest drive requests a dream; it no longer pays for one
+
+A dream used to be string concatenation, so awaiting it inside `tick()` cost
+nothing. It is now a full LLM generation on the background endpoint, which on a
+local 30B model is tens of seconds — awaiting that on the hot path would stall
+the entity mid-tick, which is precisely what "never blocking the foreground
+loop" forbids. So the rest-drive trigger now calls `request_dream()`, a
+synchronous flag-setter, and the background task composes the dream on its own
+cycle. The old inline path is preserved verbatim for the case where no
+background mind is running (disabled by config, or a bare loop in a test), so
+the rest drive still produces dreams in every configuration — the behaviour is
+added to, never removed. Covered by a test that asserts a tick completes in well
+under the time a slow background LLM takes.
+
+### The background mind does not eat its own output
+
+Dreams and summaries are stored as episodes (that is the point — they must be
+retrievable), which means they immediately become candidates to dream about and
+consolidate from. Left alone, a quiet entity would spend its background cycles
+recomposing yesterday's dreams into today's, and the knowledge graph would fill
+with concepts extracted from its own prose. `DERIVED_SOURCES = ("dream",
+"summary")` is excluded from dream, consolidation and summary input, so the
+background mind always works on lived experience. Identity reflection is the
+deliberate exception: it reads everything, because how the entity's own dreams
+and summaries read back IS evidence about who it is.
+
+### Consolidation's fallback tier is the baseline's dead writer, finally called
+
+The baseline audit named `DreamingEngine.consolidate_to_semantic()` as dead
+code — semantic memory's only writer, never invoked. Rather than leave it
+orphaned beside a new LLM extractor, it became the fallback tier: LLM extraction
+runs first, and on an exception or an unusable payload the word-frequency pass
+runs instead, so a bad structured-output day still deposits some structure. This
+satisfies the phase's "replacing or augmenting" in the direction constraint 3
+prefers. Relations whose subject or object was not among the concepts the same
+pass extracted are dropped rather than written, because `add_relation`
+auto-creates missing endpoints as untyped `general` nodes — a model that names
+one concept and three relations about it would quietly populate the graph with
+nodes nothing ever verified.
+
+### Identity reflection fails loudly instead of falling back
+
+Every other LLM path here has a heuristic fallback. Identity reflection
+deliberately does not: there is no honest heuristic for "what should this entity
+now believe about itself", and a fabricated self-narrative or an invented trait
+drift is worse than no mutation at all — it is unfalsifiable, it persists into
+every future snapshot, and it corrupts the one signature (temporal continuity)
+this phase exists to complete. So a failed reflection raises, the phase wrapper
+catches it, and the cycle records `background.phase_failed`. The self stays
+exactly as it was, which is the correct outcome when the mind that was supposed
+to revise it did not work.
+
+### One event type per identity mutation, not one lumped `identity_mutation`
+
+The phase body names `identity_mutation` as an event type, but Hard Constraint 5
+says "every identity mutation is a DISTINCT JSONL event type carrying
+before/after values and the episode IDs", and Phase 2 read that same sentence as
+`goal.spawned` / `.selected` / `.progress` / `.status_changed`. I followed the
+constraint and the precedent: `identity.interest_added`, `.value_added`,
+`.narrative_updated`, `.trait_drifted`, `.interaction_recorded`, each with
+`state_before` / `state_after` populated and the motivating episode IDs in the
+payload, plus a `background.identity_reflection` event summarizing the whole
+pass. Phase 6's `prometheus analyze` can then count mutations by kind without
+parsing a discriminator out of a payload. Trait drift events additionally record
+what the model *requested* alongside what was *applied*, so a model repeatedly
+straining against the ±0.02 cap is visible in the logs rather than silently
+clamped.
+
+### `record_interaction` only fires when there were interactions
+
+The phase says to call `record_interaction` for the user relationship on every
+reflection pass. Taken literally that would bump `interaction_count` and
+`familiarity` every M cycles whether or not anyone spoke to the entity — an
+entity left running overnight alone would wake up believing it had grown close
+to someone. So the call is gated on the reflection window actually containing
+episodes with `source` in `{"message", "chat"}`, and only those episode IDs are
+cited as its audit trail. Familiarity should be a record of contact, not of
+elapsed time.
+
+### Compression deletes the originals, after writing them into the event log
+
+"Compress old episodes into summary episodes to keep retrieval sharp" only
+sharpens retrieval if the originals stop competing in the top-k, so the summary
+pass deletes what it replaced. That is real data loss, so two things guard it.
+The full content of every compressed episode is written into the
+`background.summary` JSONL event BEFORE the deletion runs, making the log the
+forensic record and the deletion reconstructible; and
+`delete_compressed_episodes: false` turns the whole thing into a no-op deletion
+for an operator who would rather keep everything. Only episodes older than
+`summary_age_seconds` (default an hour) and only in batches are eligible, and
+the existing forgetting curve already deletes low-retention episodes, so
+deletion is not a new risk class in this codebase — just a newly deliberate one.
+
+### Bugs fixed in passing
+
+Two, both found by writing the background mind against them.
+`EpisodicMemory.retrieve_recent` fetched `limit * 3` rows and sorted THAT page
+by timestamp, but ChromaDB has no ordering guarantee — once the collection
+outgrew the page, "recent" returned whatever rows Chroma handed back first. It
+now sorts the whole collection. The same method also never returned
+`emotional_valence`, so `DreamingEngine._select_memories_for_dream` weighted
+every memory as emotionally neutral and every dream's `emotional_tone` came out
+"neutral" regardless of what it dreamt about; a regression test now asserts a
+dream about failures reads as negative. Separately, `SemanticMemory` opened its
+SQLite connection without `check_same_thread=False`, so any read of the
+knowledge graph from an API handler's worker thread raised
+`ProgrammingError` — the same fix Phase 2 applied to `GoalStore`, for the same
+reason, now that semantic memory has both a writer and a reader.
+
+### `GET /api/background` exists because the subsystem is otherwise invisible
+
+Every other cognitive subsystem — drives, emotions, identity, goals — has a
+state endpoint. The background mind is the only one that runs off the tick and
+is failure-isolated, which means without an endpoint its state is visible only
+in the JSONL log, after the fact. The endpoint returns cadence, running totals,
+the last cycle's report and recent dreams, and is what Phase 6's Background Mind
+UI panel should read from.
+
+---
+
+## Phase 4 reconciliation — merging the background mind onto Phase 3's config
+
+Phase 4 was branched before Phase 3 merged, so it never saw the `vllm` provider
+or the `llm.primary` / `llm.background` endpoint split. Both phases therefore
+built the same thing independently: a background endpoint config with
+field-level inheritance from the primary block. This entry records how the two
+were reconciled at merge.
+
+### Phase 3's endpoint design wins; Phase 4's config half was deleted
+
+Removed from `config.py`: the `BackgroundLLMConfig` model and
+`resolve_background_llm_config()`. What remains is Phase 3's design —
+`LLMConfig.primary` / `.background` as nested `LLMConfig` overlays, resolved via
+`resolve_primary()` / `resolve_background()`.
+
+The two designs agreed on the property that matters, and both were written
+defending it: a background block naming only `base_url` and `model` must
+inherit the primary's temperature, timeout and context settings rather than
+silently acquiring pydantic's defaults. Phase 4 secured it with an
+all-`None` override model; Phase 3 secured it with `model_fields_set`, which
+distinguishes "the operator set this" from "pydantic defaulted this" without
+needing a parallel model whose fields must be kept in sync with `LLMConfig`.
+Phase 3's version also carries `role` (so log lines and `llm.health` /
+`llm.prewarm` events name which mind an endpoint serves), `extra_params`, a
+validator rejecting nested endpoint blocks, and the `has_distinct_background()`
+predicate. It is strictly the more capable of the two, and it was already on
+main with the provider that consumes it.
+
+The merge hazard worth recording: this was **not** a merge conflict. Both phases
+added a field literally named `background` to the `LLMConfig` class body, far
+enough apart that git combined them without complaint. In a Python class body
+the later binding wins, so Phase 3's field survived, Phase 4's
+`BackgroundLLMConfig` became unreachable, and `resolve_background_llm_config()`
+— still called from `server.py` — would have run against a Phase-3-shaped
+object, splatting a full `LLMConfig`'s defaults over the resolved endpoint and
+silently pointing the background mind at `provider="anthropic"` instead of the
+configured vLLM server. A clean merge, a successful import, and a wrong runtime.
+Auto-merged config models deserve the same scrutiny as conflicted ones.
+
+### The background mind now opens its endpoint; Phase 3 deliberately did not
+
+Phase 3 resolved both endpoints and opened only the primary, on the grounds
+that creating a client nothing reads and nobody closes would be new dead wiring.
+That reasoning expires here: the background mind is the reader, and it owns the
+handle's lifecycle. `_startup` now opens a second provider from
+`background_llm_config` — health-checked and prewarmed like the primary — but
+only when `has_distinct_background()` is true. Without a `background` block the
+two configs are identical, so the minds share one provider object rather than
+opening two connections to the same server.
+
+Phase 3's `_prewarm_llm(llm, endpoint: LLMConfig)` signature was kept over
+Phase 4's `(llm, model: str | None)`: passing the resolved endpoint is what lets
+prewarm and health-check events record which mind they belong to. Shutdown
+closes both handles through one loop that dedupes by identity, so a shared
+provider is closed exactly once — replacing the two independent close blocks the
+merge produced. The vLLM boot test that asserted "exactly one provider was
+opened" was documenting Phase 3's temporary state, not an invariant; it now
+asserts one provider per configured endpoint, with a companion test covering the
+shared-provider path.

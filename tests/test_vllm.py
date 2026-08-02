@@ -900,22 +900,91 @@ class TestLoopBootsOnVLLM:
         finally:
             await app._shutdown()
 
-        # Exactly one provider was opened: the foreground endpoint.
-        assert len(created) == 1
-        assert created[0].role == "primary"
-        assert created[0].base_url == BASE_URL
-        # …and shutdown released the connection to the inference host.
-        assert created[0].client.is_closed
+        # Two providers were opened, one per configured endpoint: the
+        # foreground mind on `primary`, the background mind on `background`.
+        # (Phase 3 resolved the background endpoint without opening it; the
+        # background mind now owns that handle's lifecycle.)
+        assert len(created) == 2
+        by_role = {p.role: p for p in created}
+        assert set(by_role) == {"primary", "background"}
+        foreground = by_role["primary"]
+        background = by_role["background"]
+        assert foreground.base_url == BASE_URL
+        assert background.base_url == "http://inference.test:8001/v1"
+        assert background.config.model == "dreamer"
+        # …and shutdown released both connections to the inference host.
+        assert foreground.client.is_closed
+        assert background.client.is_closed
         # It thought and decided over the wire, through constrained decoding.
         assert app.consciousness._last_decision is not None
         assert app.consciousness._last_decision.parse_path == "structured"
-        assert created[0].last_structured_path == "guided_json"
+        assert foreground.last_structured_path == "guided_json"
         # Startup checks ran against the configured endpoint and were logged.
         assert str(server.requests[0].url) == f"{BASE_URL}/models"
         events = [json.loads(line) for line in
                   (tmp_path / "logs" / "events.jsonl").read_text().splitlines() if line.strip()]
         types = {e["event_type"] for e in events}
         assert {"llm.health", "llm.prewarm"} <= types
+
+    @pytest.mark.asyncio
+    async def test_no_background_block_shares_one_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With no `llm.background`, both minds share one provider object.
+
+        Opening a second client against the same endpoint would double the
+        connections for no benefit, and closing a shared provider twice at
+        shutdown would be a double-close.
+        """
+        monkeypatch.chdir(tmp_path)
+        server = MockVLLMServer()
+        created: list[VLLMProvider] = []
+        closes: list[VLLMProvider] = []
+
+        def fake_create_provider(cfg: LLMConfig) -> VLLMProvider:
+            provider = VLLMProvider(cfg)
+            provider.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(server.handler),
+                headers=dict(provider.client.headers),
+                timeout=cfg.timeout,
+            )
+            original_close = provider.close
+
+            async def counting_close() -> None:
+                closes.append(provider)
+                await original_close()
+
+            provider.close = counting_close  # type: ignore[method-assign]
+            created.append(provider)
+            return provider
+
+        config = PrometheusConfig()
+        config.llm = LLMConfig(
+            provider="vllm",
+            api_key="test-key",
+            primary={"base_url": BASE_URL, "model": "test-model"},
+        )
+        config.consciousness.max_tick_rate = 0.05
+        config.consciousness.min_tick_rate = 0.01
+
+        app = PrometheusApp(config)
+        monkeypatch.setattr("prometheus.api.server.create_provider", fake_create_provider)
+
+        await app._startup()
+        shared_foreground = app.llm
+        shared_background = app.background_llm
+        await app._shutdown()
+
+        # One endpoint configured -> one client, handed to both minds.
+        assert len(created) == 1
+        assert shared_foreground is shared_background
+        assert config.llm.has_distinct_background() is False
+        # The background endpoint still resolves — it just resolves to the primary's.
+        assert app.background_llm_config.base_url == BASE_URL
+        assert app.background_llm_config.model == "test-model"
+        # Closed exactly once, not once per mind.
+        assert closes == [created[0]]
+        assert created[0].client.is_closed
 
     @pytest.mark.asyncio
     async def test_loop_survives_a_json_object_only_endpoint(self, tmp_path: Path) -> None:

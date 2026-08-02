@@ -11,6 +11,7 @@ Endpoints:
 - GET  /api/goals/{id}    — Full goal record
 - POST /api/goals/{id}/approve — Approve a pending goal (review mode)
 - POST /api/goals/{id}/reject  — Reject a pending goal (review mode)
+- GET  /api/background    — Background-mind state (cadence, totals, dreams)
 - POST /api/config        — Update configuration at runtime
 - GET  /api/health        — Health check
 """
@@ -259,6 +260,27 @@ async def reject_goal(request: Request, goal_id: str) -> dict[str, Any]:
     if goal is None:
         return {"status": "error", "message": f"No pending goal with id {goal_id}"}
     return {"status": "ok", "goal": goal.summary_dict()}
+
+
+@router.get("/background")
+async def get_background(request: Request) -> dict[str, Any]:
+    """Get background-mind state: cadence, totals, last cycle, recent dreams.
+
+    The background mind is failure-isolated and runs off the tick, so without
+    this it is only visible in the JSONL log after the fact.
+    """
+    prometheus = _get_prometheus(request)
+    if prometheus.consciousness is None:
+        return {"error": "Consciousness loop not initialized"}
+
+    background = prometheus.consciousness.background_mind
+    if background is None:
+        return {"enabled": False, "running": False, "reason": "not attached"}
+
+    summary = background.get_summary()
+    semantic = prometheus.consciousness._semantic
+    summary["knowledge_graph"] = semantic.get_summary()
+    return summary
 
 
 @router.post("/config")

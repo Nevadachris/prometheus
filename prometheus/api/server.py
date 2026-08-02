@@ -48,9 +48,10 @@ class PrometheusApp:
         self.event_bus: EventBus | None = None
         self.event_logger: EventLogger | None = None
         self.llm: Any | None = None
+        self.background_llm: Any | None = None
         # Resolved endpoints: the foreground mind runs on `primary`; the
-        # background mind (Phase 4) runs on `background`, which falls back to
-        # the primary endpoint when it isn't configured separately.
+        # background mind runs on `background`, which falls back to the primary
+        # endpoint when it isn't configured separately.
         self.primary_llm_config = config.llm.resolve_primary()
         self.background_llm_config = config.llm.resolve_background()
         self.app = self._create_app()
@@ -99,9 +100,12 @@ class PrometheusApp:
         self.event_bus = EventBus(namespace="prometheus")
         self.event_logger = EventLogger(log_path=config.logging.event_log_path)
 
-        # LLM provider — the foreground mind's endpoint. The background mind's
-        # endpoint is resolved and reported here but not opened: nothing reads
-        # it until the background worker exists.
+        # LLM providers, one per resolved endpoint. The foreground mind
+        # (thoughts, decisions, chat) runs on `primary`; the background mind
+        # (dreams, consolidation, identity reflection) runs on `background`, so
+        # a long background generation cannot occupy the endpoint the loop is
+        # waiting on. Both configs come from `LLMConfig.resolve_*()` — never
+        # from the raw `llm` block, which is the shared-defaults container.
         primary_cfg = self.primary_llm_config
         background_cfg = self.background_llm_config
         logger.info(
@@ -117,6 +121,19 @@ class PrometheusApp:
         await self._health_check_llm(llm, primary_cfg)
         if primary_cfg.prewarm:
             await self._prewarm_llm(llm, primary_cfg)
+
+        # Only open a second client when `llm.background` names a distinct
+        # endpoint. Without one the resolved configs are identical, so the two
+        # minds share the provider object rather than opening two connections
+        # against the same server.
+        if config.llm.has_distinct_background():
+            background_llm = create_provider(background_cfg)
+            await self._health_check_llm(background_llm, background_cfg)
+            if background_cfg.prewarm:
+                await self._prewarm_llm(background_llm, background_cfg)
+        else:
+            background_llm = llm
+        self.background_llm = background_llm
 
         # Memory systems
         episodic = EpisodicMemory(db_path=config.memory.episodic_db_path)
@@ -159,6 +176,7 @@ class PrometheusApp:
             episodic_memory=episodic,
             semantic_memory=semantic,
             tool_registry=tool_registry,
+            background_llm=background_llm,
         )
 
         await self.consciousness.start()
@@ -230,14 +248,22 @@ class PrometheusApp:
         if self.consciousness:
             await self.consciousness.stop()
 
-        # Release the connection to the inference host. Never fatal: shutdown
-        # must finish even if the endpoint is already gone.
-        if self.llm:
+        # Release the connections to the inference host. Never fatal: shutdown
+        # must finish even if the endpoint is already gone. The background
+        # handle is only a distinct object when `llm.background` named its own
+        # endpoint, so dedupe by identity to avoid closing a shared provider
+        # twice.
+        closed: list[Any] = []
+        for provider in (self.background_llm, self.llm):
+            if provider is None or any(provider is done for done in closed):
+                continue
+            closed.append(provider)
             try:
-                await self.llm.close()
+                await provider.close()
             except Exception:
                 logger.warning("Closing the LLM provider failed", exc_info=True)
-            self.llm = None
+        self.llm = None
+        self.background_llm = None
 
         if self.event_logger:
             await self.event_logger.close()

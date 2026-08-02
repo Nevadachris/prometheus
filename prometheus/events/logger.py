@@ -226,6 +226,79 @@ class EventLogger:
             entity_id=entity_id,
         )
 
+    async def log_background_event(
+        self,
+        subtype: str,
+        reason: str,
+        data: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log a background-mind event.
+
+        The background mind is failure-isolated from the foreground loop, so
+        the JSONL log is the only place its work is visible after the fact.
+        Each payload carries both the inputs it worked from (episode IDs, the
+        episodes themselves for a summary) and the outputs it produced.
+
+        Args:
+            subtype: E.g. "cycle", "dream", "consolidation", "summary",
+                "identity_reflection", "phase_failed".
+            reason: Provenance — cadence, or how the output was produced
+                (llm_composed / concatenation_fallback / llm_extracted /
+                frequency_fallback / llm_summarized).
+            data: Event-specific payload with `inputs` and `outputs`.
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"background.{subtype}",
+            data={"reason": reason, **(data or {})},
+            trigger=reason,
+            entity_id=entity_id,
+        )
+
+    async def log_identity_event(
+        self,
+        subtype: str,
+        field: str,
+        reason: str,
+        before: dict[str, Any] | None = None,
+        after: dict[str, Any] | None = None,
+        episode_ids: list[str] | None = None,
+        data: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log one identity mutation.
+
+        Every identity mutation is a distinct JSONL event type carrying
+        before/after values and the episode IDs that motivated it (Hard
+        Constraint 5 in the build plan). Identity is the slowest-moving,
+        least-reversible state the entity has; nothing may change it silently.
+
+        Args:
+            subtype: E.g. "interest_added", "value_added", "narrative_updated",
+                "trait_drifted", "interaction_recorded".
+            field: The self-model field that changed.
+            reason: What motivated the mutation.
+            before: The field's value before the mutation.
+            after: The field's value after the mutation.
+            episode_ids: Episodes that motivated it — the audit trail.
+            data: Extra payload (reasoning, cycle number, drift amounts).
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"identity.{subtype}",
+            data={
+                "field": field,
+                "reason": reason,
+                "episode_ids": list(episode_ids or []),
+                **(data or {}),
+            },
+            state_before=before,
+            state_after=after,
+            trigger=reason,
+            entity_id=entity_id,
+        )
+
     async def close(self) -> None:
         """Close the log file."""
         if self._file and not self._file.closed:
