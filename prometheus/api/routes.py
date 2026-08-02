@@ -7,6 +7,10 @@ Endpoints:
 - GET  /api/drives        — Current drive levels
 - GET  /api/emotions      — Current emotional state
 - GET  /api/identity      — Identity and personality info
+- GET  /api/goals         — List goals (optionally filtered by status)
+- GET  /api/goals/{id}    — Full goal record
+- POST /api/goals/{id}/approve — Approve a pending goal (review mode)
+- POST /api/goals/{id}/reject  — Reject a pending goal (review mode)
 - POST /api/config        — Update configuration at runtime
 - GET  /api/health        — Health check
 """
@@ -17,6 +21,8 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
+
+from prometheus.core.goals import VALID_STATUSES
 
 router = APIRouter()
 
@@ -186,6 +192,73 @@ async def get_identity(request: Request) -> dict[str, Any]:
             for eid, rel in identity.relationships.items()
         },
     }
+
+
+@router.get("/goals")
+async def list_goals(request: Request, status: str = "") -> dict[str, Any]:
+    """List goals, optionally filtered by status.
+
+    Args:
+        status: Optional filter — active / paused / pending / completed /
+            abandoned. Empty returns all goals.
+    """
+    prometheus = _get_prometheus(request)
+    if prometheus.consciousness is None:
+        return {"error": "Consciousness loop not initialized"}
+
+    goals_system = prometheus.consciousness.goal_system
+    if status and status not in VALID_STATUSES:
+        return {
+            "error": f"Unknown status '{status}'",
+            "valid_statuses": sorted(VALID_STATUSES),
+        }
+
+    goals = goals_system.store.list_goals(status or None)
+    return {
+        "goals": [g.summary_dict() for g in goals],
+        "count": len(goals),
+        "active_goal_id": goals_system.active_goal_id,
+        "review_mode": prometheus.config.goals.review_mode,
+    }
+
+
+@router.get("/goals/{goal_id}")
+async def get_goal(request: Request, goal_id: str) -> dict[str, Any]:
+    """Get one goal's full record, including progress and valence history."""
+    prometheus = _get_prometheus(request)
+    if prometheus.consciousness is None:
+        return {"error": "Consciousness loop not initialized"}
+
+    goal = prometheus.consciousness.goal_system.store.get(goal_id)
+    if goal is None:
+        return {"error": f"No goal with id {goal_id}"}
+    return {"goal": goal.model_dump()}
+
+
+@router.post("/goals/{goal_id}/approve")
+async def approve_goal(request: Request, goal_id: str) -> dict[str, Any]:
+    """Approve a PENDING goal into ACTIVE (review mode)."""
+    prometheus = _get_prometheus(request)
+    if prometheus.consciousness is None:
+        return {"error": "Consciousness loop not initialized"}
+
+    goal = await prometheus.consciousness.goal_system.approve_goal(goal_id)
+    if goal is None:
+        return {"status": "error", "message": f"No pending goal with id {goal_id}"}
+    return {"status": "ok", "goal": goal.summary_dict()}
+
+
+@router.post("/goals/{goal_id}/reject")
+async def reject_goal(request: Request, goal_id: str) -> dict[str, Any]:
+    """Reject a PENDING goal into ABANDONED (review mode)."""
+    prometheus = _get_prometheus(request)
+    if prometheus.consciousness is None:
+        return {"error": "Consciousness loop not initialized"}
+
+    goal = await prometheus.consciousness.goal_system.reject_goal(goal_id)
+    if goal is None:
+        return {"status": "error", "message": f"No pending goal with id {goal_id}"}
+    return {"status": "ok", "goal": goal.summary_dict()}
 
 
 @router.post("/config")

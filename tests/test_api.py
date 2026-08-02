@@ -78,6 +78,7 @@ def consciousness_loop(tmp_path: Path) -> ConsciousnessLoop:
     """Create a consciousness loop with mock LLM for testing."""
     config = PrometheusConfig()
     config.persistence.path = str(tmp_path / "self_state.json")
+    config.goals.db_path = str(tmp_path / "goals.db")
     llm = MockLLMProvider()
     event_bus = EventBus(namespace="test")
     event_logger = EventLogger(log_path=str(tmp_path / "events.jsonl"))
@@ -279,6 +280,80 @@ class TestMemoriesEndpoint:
         response = app_with_consciousness.get("/api/memories?query=curiosity&limit=3")
         assert response.status_code == 200
         assert "memories" in response.json()
+
+
+class TestGoalEndpoints:
+    """Tests for the goal endpoints, including the review-mode workflow."""
+
+    def _seed_goal(self, client: TestClient, status: str = "pending"):
+        from prometheus.core.goals import Goal
+
+        loop = client.app.state.prometheus.consciousness
+        goal = Goal(
+            title="Reviewable goal",
+            description="A goal awaiting operator review.",
+            status=status,
+            motivation={"curiosity": 0.8},
+        )
+        loop.goal_system.store.save(goal)
+        return goal
+
+    def test_list_goals_empty(self, app_with_consciousness: TestClient) -> None:
+        response = app_with_consciousness.get("/api/goals")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["goals"] == []
+        assert data["count"] == 0
+        assert data["active_goal_id"] is None
+        assert data["review_mode"] is False
+
+    def test_list_goals_with_status_filter(self, app_with_consciousness: TestClient) -> None:
+        self._seed_goal(app_with_consciousness, status="pending")
+        self._seed_goal(app_with_consciousness, status="active")
+
+        data = app_with_consciousness.get("/api/goals?status=pending").json()
+        assert data["count"] == 1
+        assert data["goals"][0]["status"] == "pending"
+
+    def test_list_goals_rejects_bad_status(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/goals?status=bogus").json()
+        assert "error" in data
+        assert "valid_statuses" in data
+
+    def test_get_goal_detail(self, app_with_consciousness: TestClient) -> None:
+        goal = self._seed_goal(app_with_consciousness)
+        data = app_with_consciousness.get(f"/api/goals/{goal.id}").json()
+        assert data["goal"]["id"] == goal.id
+        assert data["goal"]["description"] == goal.description
+        assert "valence_history" in data["goal"]
+
+    def test_get_goal_missing(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/goals/nope").json()
+        assert "error" in data
+
+    def test_approve_pending_goal(self, app_with_consciousness: TestClient) -> None:
+        goal = self._seed_goal(app_with_consciousness, status="pending")
+        response = app_with_consciousness.post(f"/api/goals/{goal.id}/approve")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "ok"
+        assert data["goal"]["status"] == "active"
+
+    def test_reject_pending_goal(self, app_with_consciousness: TestClient) -> None:
+        goal = self._seed_goal(app_with_consciousness, status="pending")
+        data = app_with_consciousness.post(f"/api/goals/{goal.id}/reject").json()
+        assert data["status"] == "ok"
+        assert data["goal"]["status"] == "abandoned"
+
+    def test_approve_non_pending_fails(self, app_with_consciousness: TestClient) -> None:
+        goal = self._seed_goal(app_with_consciousness, status="active")
+        data = app_with_consciousness.post(f"/api/goals/{goal.id}/approve").json()
+        assert data["status"] == "error"
+
+    def test_state_endpoint_exposes_active_goal(self, app_with_consciousness: TestClient) -> None:
+        data = app_with_consciousness.get("/api/state").json()
+        assert "active_goal_id" in data
+        assert "active_goal_title" in data
 
 
 class TestIdentityEndpoint:

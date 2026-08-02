@@ -15,6 +15,9 @@ class CognitiveContext(dict):
         working_memory: list[str] — recent thoughts/events
         relevant_memories: list[dict] — retrieved episodic memories
         current_mood: str — human-readable mood summary
+        active_goal: dict | None — the selected goal shaping this tick
+            (title, description, open_questions, next_actions, artifacts,
+            ticks_invested, recent_valence, expression_hint)
     """
 
     pass
@@ -41,6 +44,7 @@ class PromptBuilder:
 
         sections = [
             self._build_identity_section(identity),
+            self._build_goal_section(context.get("active_goal")),
             self._build_emotional_section(context.get("emotions", {})),
             self._build_drives_section(context.get("drives", {})),
             self._build_memory_section(
@@ -141,10 +145,7 @@ class PromptBuilder:
             f"the most interesting page. Searching alone just gives summaries — fetch the full content.\n\n"
             f"SHELL PATHS: Each shell command starts in /home/prometheus. Use absolute paths or\n"
             f"'cd <dir> && <cmd>' to work in subdirectories.\n\n"
-            f"PROJECT DEPTH: Before creating a new project directory, ALWAYS check what already\n"
-            f"exists with 'ls ~/projects'. Prefer deepening existing projects (add features,\n"
-            f"improve code, write tests, add documentation) over starting new ones. Creating\n"
-            f"too many shallow projects is wasteful — depth and iteration show real competence.\n"
+            f"{self._build_goal_focus_instruction(context.get('active_goal'))}"
         )
 
         return [
@@ -231,6 +232,77 @@ class PromptBuilder:
             Message(role=MessageRole.SYSTEM, content=system),
             Message(role=MessageRole.USER, content=user_content),
         ]
+
+    def _build_goal_focus_instruction(self, goal: dict[str, Any] | None) -> str:
+        """Decision-prompt instruction keeping actions pointed at the goal.
+
+        Replaces the old generic "PROJECT DEPTH" patch, which hand-compensated
+        for the absence of a goal layer.
+        """
+        if not goal:
+            return (
+                "FOCUS: You have no current goal. If something here genuinely "
+                "interests you, act on it — sustained work on one thing beats "
+                "scattered dabbling.\n"
+            )
+
+        lines = [f"GOAL FOCUS: You are pursuing \"{goal.get('title', '')}\"."]
+        actions = goal.get("next_actions") or []
+        if actions:
+            lines.append(f"Your top planned step: {actions[0]}")
+        questions = goal.get("open_questions") or []
+        if questions:
+            lines.append(f"Biggest open question: {questions[0]}")
+        lines.append(
+            "Prefer actions that advance THIS goal — answer its questions, "
+            "build its artifacts, take its next step. Deepen before you wander."
+        )
+        return "\n".join(lines) + "\n"
+
+    def _build_goal_section(self, goal: dict[str, Any] | None) -> str:
+        """Build the current-goal section of the system prompt.
+
+        This is what makes wanting have an object: the selected goal, its
+        open questions, and its next actions shape every thought and decision
+        the tick produces.
+        """
+        if not goal:
+            return ""
+
+        parts = ["## Your Current Goal"]
+        parts.append(f"Goal: {goal.get('title', '')}")
+        if goal.get("description"):
+            parts.append(f"Why: {goal['description']}")
+
+        questions = goal.get("open_questions") or []
+        if questions:
+            parts.append(
+                "Open questions you want answered:\n"
+                + "\n".join(f"  - {q}" for q in questions)
+            )
+
+        actions = goal.get("next_actions") or []
+        if actions:
+            parts.append(
+                "Your planned next actions (most important first):\n"
+                + "\n".join(f"  - {a}" for a in actions)
+            )
+
+        artifacts = goal.get("artifacts") or []
+        if artifacts:
+            parts.append(f"Artifacts so far: {', '.join(artifacts)}")
+
+        invested = goal.get("ticks_invested", 0)
+        if invested:
+            parts.append(f"You have invested {invested} cognitive cycles in this goal.")
+
+        if goal.get("expression_hint"):
+            parts.append(
+                "Your expression drive is high: consider journaling or writing "
+                "up your progress on this goal."
+            )
+
+        return "\n".join(parts)
 
     def _build_identity_section(self, identity: dict[str, Any]) -> str:
         """Build the identity section of the system prompt."""

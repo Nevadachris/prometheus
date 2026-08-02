@@ -152,12 +152,19 @@ class EpisodicMemory:
                     }],
                 )
 
-        # If emotional filter provided, boost mood-congruent memories
+        # Mood-congruent retrieval: memories whose emotional valence matches
+        # the current state get a relevance boost, and the boost actually
+        # re-ranks the results (distance is cosine distance — lower is more
+        # similar — so the boost subtracts from it). Before Phase 2 the boost
+        # was computed and never read; a no-op is worse than absence.
         if emotional_filter and episodes:
             target_valence = emotional_filter.get("valence", 0)
             for ep in episodes:
                 valence_match = 1.0 - abs(ep.get("emotional_valence", 0) - target_valence)
                 ep["relevance_boost"] = valence_match * 0.2
+            episodes.sort(
+                key=lambda ep: ep.get("distance", 1.0) - ep.get("relevance_boost", 0.0),
+            )
 
         return episodes
 

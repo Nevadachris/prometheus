@@ -101,6 +101,7 @@ class EventLogger:
         parse_path: str | None = None,
         forced: bool | None = None,
         drives: dict[str, float] | None = None,
+        goal_id: str | None = None,
     ) -> None:
         """Convenience method for logging a consciousness loop tick.
 
@@ -115,6 +116,8 @@ class EventLogger:
             parse_path: How the decision was produced (structured / fallback / forced / ...).
             forced: Whether the circuit breaker forced this action.
             drives: Current drive levels.
+            goal_id: The goal this tick's decision served (None when no goal
+                was selectable).
         """
         await self.log(
             event_type="consciousness.tick",
@@ -127,6 +130,7 @@ class EventLogger:
                 "parse_path": parse_path,
                 "circuit_breaker_forced": forced,
                 "drives": drives,
+                "goal_id": goal_id,
             },
             state_after=state,
             trigger=trigger,
@@ -182,6 +186,42 @@ class EventLogger:
         await self.log(
             event_type=f"self_state.{subtype}",
             data={"reason": reason, **(data or {})},
+            trigger=reason,
+            entity_id=entity_id,
+        )
+
+    async def log_goal_event(
+        self,
+        subtype: str,
+        goal_id: str,
+        reason: str,
+        data: dict[str, Any] | None = None,
+        before: dict[str, Any] | None = None,
+        after: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log a goal mutation or selection event.
+
+        Every goal mutation is a distinct JSONL event type carrying
+        before/after values and the reasoning or episode IDs that motivated it
+        (Hard Constraint 5 in the build plan).
+
+        Args:
+            subtype: E.g. "spawned", "selected", "progress", "status_changed".
+            reason: Provenance — what motivated the event (origin, criteria,
+                API action, ...).
+            goal_id: The goal this event belongs to.
+            data: Event-specific payload (selection breakdown, progress entry,
+                motivating thought, episode IDs).
+            before: Goal summary before the mutation (None for spawns).
+            after: Goal summary after the mutation.
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"goal.{subtype}",
+            data={"goal_id": goal_id, "reason": reason, **(data or {})},
+            state_before=before,
+            state_after=after,
             trigger=reason,
             entity_id=entity_id,
         )

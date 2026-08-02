@@ -136,6 +136,10 @@ def build_loop(
     """Build a consciousness loop wired to tmp-dir storage."""
     config = config or PrometheusConfig()
     config.memory.episodic_db_path = str(tmp_path / f"chroma-{name}")
+    # Keep the goal store inside the test's tmp dir so loop tests never touch
+    # a real data/goals.db. A shared tmp_path deliberately shares the store —
+    # that is what the restart-continuity tests rely on.
+    config.goals.db_path = str(tmp_path / "goals.db")
 
     registry = ToolRegistry()
     for tool in tools or []:
@@ -948,6 +952,7 @@ async def main():
     config.persistence.path = snapshot_path
     config.persistence.snapshot_interval_ticks = 3
     config.memory.episodic_db_path = workdir + "/chroma"
+    config.goals.db_path = workdir + "/goals.db"
 
     loop = ConsciousnessLoop(
         config=config,

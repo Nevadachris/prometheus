@@ -121,6 +121,26 @@ identity:
   agreeableness: 0.7
   neuroticism: 0.3
 
+# ─── Goal System (the intentionality layer) ──────────────────────────────────
+# Goals give wanting an object: drives select goals, goals generate actions,
+# and memory retrieval keys on the active goal. Goal records live in SQLite;
+# the self-state snapshot carries only references to them.
+goals:
+  db_path: "data/goals.db"            # SQLite store for all goal records
+  max_active_goals: 3                 # novelty may spawn new goals only below this
+  review_mode: false                  # true = new goals start PENDING until approved
+                                      # via POST /api/goals/{id}/approve (or rejected)
+  spawn_cooldown_ticks: 20            # min ticks between spawns
+  staleness_weight: 0.3               # boost for not-recently-selected goals (0 = off)
+  staleness_horizon_ticks: 24         # ticks of neglect at which the boost saturates
+  valence_gain: 2.0                   # how strongly recent outcome valence scales selection
+  valence_window: 5                   # recent valence entries considered (older fades)
+  pause_valence_threshold: -0.1       # mean recent valence <= this pauses the goal
+  min_valence_entries_to_pause: 3     # one bad outcome can't pause a goal
+  pause_cooldown_ticks: 30            # paused goals become eligible again after this
+  max_pauses_before_abandon: 3        # paused this many times -> abandoned
+  competence_deepen_boost: 1.5        # high competence deepens the most-invested goal
+
 # ─── Self-State Persistence ──────────────────────────────────────────────────
 # The entity's mutable self — drive levels and satisfaction timestamps, the
 # full emotional state, the identity self-model (traits, interests, values,
