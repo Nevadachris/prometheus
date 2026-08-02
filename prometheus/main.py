@@ -24,7 +24,10 @@ def cli() -> None:
     start_parser.add_argument(
         "--host",
         default=None,
-        help="Override server host",
+        help=(
+            "Override the API bind address (config: server.host, default "
+            "127.0.0.1). The API is unauthenticated — see docs/OPERATIONS.md"
+        ),
     )
     start_parser.add_argument(
         "--port", "-p",
@@ -123,6 +126,25 @@ def _analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_loopback(host: str) -> bool:
+    """Whether a bind address reaches only this machine.
+
+    Used to decide whether to warn at startup: the API is unauthenticated, so
+    every non-loopback bind is an operator decision that should be visible.
+    Anything unparseable (a hostname, an empty string, `0.0.0.0`) counts as
+    non-loopback — the warning is cheap and a missed exposure is not.
+    """
+    import ipaddress
+
+    candidate = (host or "").strip().strip("[]")
+    if candidate.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
 def _start_server(args: argparse.Namespace) -> None:
     """Start the Prometheus server with the consciousness loop."""
     import uvicorn
@@ -155,6 +177,21 @@ def _start_server(args: argparse.Namespace) -> None:
           f"{'' if config.llm.has_distinct_background() else ' [inherited]'}")
     print(f"Server: http://{config.server.host}:{config.server.port}")
     print(f"WebSocket: ws://{config.server.host}:{config.server.port}/ws/consciousness")
+    if not _is_loopback(config.server.host):
+        # The API has no auth: chat, goal approve/reject and POST /config are
+        # open to whoever can reach the port. Binding off-loopback is a
+        # deliberate operator choice, so say so where it cannot be missed.
+        print(f"WARNING: the API is UNAUTHENTICATED and bound to "
+              f"{config.server.host} — anything that can reach "
+              f"{config.server.host}:{config.server.port} can chat as the "
+              f"operator, approve or reject goals, and change drive config. "
+              f"Put it behind a tailscale ACL or an authenticating proxy "
+              f"(docs/OPERATIONS.md §8).")
+        logging.getLogger("prometheus.api").warning(
+            "[server] API bound to %s:%d with no authentication — see "
+            "docs/OPERATIONS.md §8",
+            config.server.host, config.server.port,
+        )
     if config.safety.kill_file_enabled:
         print(f"Manual brake: touch {config.safety.kill_file_path} "
               f"(snapshots state and halts cleanly; see docs/OPERATIONS.md)")

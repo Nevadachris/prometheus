@@ -19,6 +19,7 @@ from prometheus.llm import create_provider
 REPO = Path(__file__).resolve().parent.parent
 README = REPO / "README.md"
 OBSERVATIONS = REPO / "docs" / "observations" / "README.md"
+OPERATIONS = REPO / "docs" / "OPERATIONS.md"
 
 # Paths the README names that are created at runtime, not committed.
 RUNTIME_PATHS = {
@@ -35,6 +36,11 @@ def readme() -> str:
 @pytest.fixture(scope="module")
 def observations() -> str:
     return OBSERVATIONS.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def operations() -> str:
+    return OPERATIONS.read_text(encoding="utf-8")
 
 
 class TestRepoHygiene:
@@ -227,3 +233,42 @@ class TestObservationsFramework:
 
     def test_points_at_the_analysis_tool(self, observations: str) -> None:
         assert "prometheus analyze" in observations
+
+
+class TestSetupPrerequisites:
+    """The Tests section must name what a fresh clone needs before it is green."""
+
+    def test_chroma_model_download_is_stated(self, readme: str) -> None:
+        section = readme.split("## Tests", 1)[1].split("\n## ", 1)[0]
+        assert "ChromaDB" in section
+        assert "embedding model" in section
+
+    def test_file_descriptor_limit_is_stated(self, readme: str) -> None:
+        section = readme.split("## Tests", 1)[1].split("\n## ", 1)[0]
+        assert "ulimit -n" in section
+        assert "EMFILE" in section
+
+
+class TestOperationsDoc:
+    """OPERATIONS.md is the operator's contract; the code must match it."""
+
+    def test_documents_the_bind_address_default(self, operations: str) -> None:
+        from prometheus.config import ServerConfig
+
+        assert ServerConfig().host in operations
+        assert "server.host" in operations
+        assert "--host" in operations
+
+    def test_says_the_api_is_unauthenticated(self, operations: str) -> None:
+        lowered = operations.lower()
+        assert "no authentication" in lowered or "unauthenticated" in lowered
+        # The endpoints that make exposure matter are named, not hand-waved.
+        for endpoint in ("/api/chat", "/api/config"):
+            assert endpoint in operations
+
+    def test_documents_the_duplicate_goal_guard(self, operations: str) -> None:
+        from prometheus.config import GoalsConfig
+
+        assert "goals.duplicate_similarity_threshold" in operations
+        assert str(GoalsConfig().duplicate_similarity_threshold) in operations
+        assert "goal.spawn_suppressed" in operations

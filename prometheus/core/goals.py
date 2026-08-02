@@ -21,7 +21,8 @@ Three moving parts:
   pausing, abandonment, completion, and review mode.
 
 Observability: every goal mutation is a distinct JSONL event type
-(`goal.spawned` / `goal.selected` / `goal.progress` / `goal.status_changed`)
+(`goal.spawned` / `goal.selected` / `goal.progress` / `goal.status_changed`,
+plus `goal.spawn_suppressed` for a spawn the duplicate guard refused)
 carrying before/after values and the reasoning or episode IDs that motivated
 it. Per-cycle INFO lines are prefixed `[goal]`. A goal's `origin` is the
 provenance analogue of a decision's `parse_path`: how the goal came to exist
@@ -415,6 +416,43 @@ def word_overlap(needle: str, haystack: str) -> float:
     return len(words & hay) / len(words)
 
 
+def text_similarity(a: str, b: str) -> float:
+    """Symmetric content-word overlap (Jaccard) between two texts.
+
+    `word_overlap` is deliberately directional — "how much of this question
+    did that action address" — which is the wrong shape for duplicate
+    detection: a two-word title sits entirely inside a longer one without the
+    two naming the same goal. Jaccard is symmetric, so neither argument order
+    nor length can inflate the score. Texts with no content words score 0.0:
+    no signal is not evidence of duplication.
+    """
+    words_a = _content_words(a)
+    words_b = _content_words(b)
+    if not words_a or not words_b:
+        return 0.0
+    return len(words_a & words_b) / len(words_a | words_b)
+
+
+def goal_similarity(
+    title_a: str, description_a: str, title_b: str, description_b: str,
+) -> float:
+    """How near-identical two goals are, on [0, 1].
+
+    The stronger of two readings: the titles alone, and the whole body
+    (title + description). Either is enough on its own — two goals with the
+    same title are the same object of wanting whatever their prose does, and
+    a reworded title over a near-identical description is the same goal with a
+    new label. The body comparison also covers heuristic-fallback goals, whose
+    title is just the first sentence of their description.
+    """
+    return max(
+        text_similarity(title_a, title_b),
+        text_similarity(
+            f"{title_a} {description_a}", f"{title_b} {description_b}",
+        ),
+    )
+
+
 def extract_project_artifacts(*texts: str) -> list[str]:
     """Pull ~/projects paths out of tool args and outputs, deduplicated."""
     found: list[str] = []
@@ -717,7 +755,13 @@ class GoalSystem:
 
     # ── Spawning ──────────────────────────────────────────────────────────
 
-    def can_spawn(self, tick_number: int, drives: DriveSystem) -> bool:
+    def can_spawn(
+        self,
+        tick_number: int,
+        drives: DriveSystem,
+        title: str = "",
+        description: str = "",
+    ) -> bool:
         """Whether spawn conditions hold this tick.
 
         High novelty may spawn a new goal while ACTIVE+PENDING goals are below
@@ -725,6 +769,25 @@ class GoalSystem:
         cannot become a spawn amplifier) and the spawn cooldown has elapsed.
         Bootstrap exception: with no live goals at all, any active drive may
         spawn — intentionality needs an object before it needs restraint.
+
+        The candidate text is the duplicate guard, and it only exists after
+        generation — so the pre-generation call (no candidate) answers "may the
+        entity want something new", and the post-generation call answers "is
+        this a thing it already wants". A candidate too similar to a live goal
+        is refused: without this, a model that keeps returning the same spawn
+        payload fills every slot with near-identical goals, and selection then
+        thrashes between them because staleness penalizes whichever was just
+        picked.
+
+        Args:
+            tick_number: Current consciousness tick.
+            drives: Live drive system.
+            title: Candidate goal title, once one exists.
+            description: Candidate goal description, once one exists.
+
+        Returns:
+            True if a goal may be spawned (and, given a candidate, if that
+            candidate is not one the entity already has).
         """
         if self._last_spawn_tick > 0 and (
             tick_number - self._last_spawn_tick < self._config.spawn_cooldown_ticks
@@ -733,9 +796,38 @@ class GoalSystem:
         live_count = self._store.count((GoalStatus.ACTIVE, GoalStatus.PENDING))
         if live_count >= self._config.max_active_goals:
             return False
+        if (title or description) and self.find_duplicate(title, description):
+            return False
         if live_count == 0:
             return drives.any_drive_active()
         return drives.get_drive("novelty").is_active
+
+    def find_duplicate(
+        self, title: str, description: str = "",
+    ) -> tuple[Goal, float] | None:
+        """The live goal a candidate duplicates, with its similarity score.
+
+        Compared against ACTIVE, PENDING and PAUSED goals — the entity's
+        present. PAUSED matters most: a paused goal's slot is deliberately free
+        (Phase 2), so without it here the entity would pause a goal for
+        frustration and immediately spawn its twin, routing straight around the
+        frustration mechanism. COMPLETED and ABANDONED goals are history, and
+        returning to something once finished or given up on is a real choice,
+        not a duplicate.
+
+        Returns:
+            `(goal, similarity)` for the closest live goal at or above
+            `duplicate_similarity_threshold`, or None.
+        """
+        threshold = self._config.duplicate_similarity_threshold
+        best: tuple[Goal, float] | None = None
+        for existing in self._store.list_goals(LIVE_STATUSES):
+            score = goal_similarity(
+                title, description, existing.title, existing.description,
+            )
+            if score >= threshold and (best is None or score > best[1]):
+                best = (existing, score)
+        return best
 
     async def maybe_spawn_goal(
         self,
@@ -769,6 +861,19 @@ class GoalSystem:
         goal = await self._generate_goal(
             drives, thought_content, perception_summary, set(available_tools),
         )
+
+        # Second gate, now that there is something to compare: a candidate too
+        # similar to a goal the entity already has is not a new object of
+        # wanting. The cooldown restarts either way — the attempt already cost
+        # a generation, and without that a model stuck on one payload would
+        # spend one every think-tick for as long as novelty stayed high.
+        if not self.can_spawn(
+            tick_number, drives, title=goal.title, description=goal.description,
+        ):
+            await self._log_spawn_suppressed(tick_number, goal, thought_content)
+            self._last_spawn_tick = tick_number
+            return None
+
         goal.status = (
             GoalStatus.PENDING if self._config.review_mode else GoalStatus.ACTIVE
         )
@@ -800,6 +905,58 @@ class GoalSystem:
             },
         )
         return goal
+
+    async def _log_spawn_suppressed(
+        self, tick_number: int, candidate: Goal, thought_content: str,
+    ) -> None:
+        """Record a spawn the duplicate guard refused.
+
+        The event is filed against the goal that already exists: nothing about
+        it changed, but it is the reason the candidate did not become a goal,
+        and a log that shows only successful spawns cannot answer "how often
+        did the model try to want the same thing twice".
+        """
+        found = self.find_duplicate(candidate.title, candidate.description)
+        if found is None:
+            # The store is readable (and writable, via approve/reject) from API
+            # handlers, so a gate can change between the two `can_spawn` calls.
+            # Nothing to attribute the suppression to; say so and move on.
+            logger.info(
+                "[goal] spawn refused after generation title=%r origin=%s "
+                "(conditions changed; no duplicate found)",
+                candidate.title[:60], candidate.origin,
+            )
+            return
+
+        existing, score = found
+        logger.info(
+            "[goal] spawn suppressed as duplicate similarity=%.2f threshold=%.2f "
+            "candidate=%r origin=%s duplicates id=%s title=%r",
+            score, self._config.duplicate_similarity_threshold,
+            candidate.title[:60], candidate.origin, existing.id,
+            existing.title[:60],
+        )
+        await self._log_event(
+            "spawn_suppressed",
+            goal=existing,
+            reason="duplicate_of_live_goal",
+            before=None,
+            data={
+                "tick_number": tick_number,
+                "similarity": round(score, 4),
+                "threshold": self._config.duplicate_similarity_threshold,
+                "motivated_by_thought": thought_content[:500],
+                "candidate": {
+                    "title": candidate.title,
+                    "description": candidate.description,
+                    "origin": candidate.origin,
+                    "open_questions": candidate.open_questions,
+                    "next_actions": [
+                        a.model_dump() for a in candidate.next_actions
+                    ],
+                },
+            },
+        )
 
     async def _generate_goal(
         self,

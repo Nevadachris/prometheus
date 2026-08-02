@@ -124,8 +124,15 @@ class TestDefaultConfig:
 
     def test_default_server_config(self) -> None:
         config = ServerConfig()
-        assert config.host == "0.0.0.0"
+        # Loopback by default: the API is unauthenticated, so a reachable bind
+        # hands chat, goal approve/reject and POST /config to whoever can route
+        # to the port. Exposure must be an operator's explicit decision.
+        assert config.host == "127.0.0.1"
         assert config.port == 8000
+
+    def test_server_host_is_overridable(self) -> None:
+        """The default is loopback; binding an interface stays possible."""
+        assert ServerConfig(host="100.64.0.7").host == "100.64.0.7"
 
     def test_default_persistence_config(self) -> None:
         config = PersistenceConfig()
@@ -216,6 +223,12 @@ class TestLoadConfig:
         config = load_config(example)
         assert config.persistence.enabled is True
         assert config.persistence.snapshot_interval_ticks == 12
+
+    def test_example_config_does_not_publish_the_api(self) -> None:
+        """The documented default must not expose the unauthenticated API."""
+        example = Path(__file__).resolve().parents[1] / "config.example.yaml"
+        config = load_config(example)
+        assert config.server.host == "127.0.0.1"
 
     def test_example_config_documents_two_distinct_endpoints(self) -> None:
         """The documented deployment is two independent single-GPU vLLM servers."""

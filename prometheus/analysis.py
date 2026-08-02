@@ -117,6 +117,9 @@ class GoalStats(BaseModel):
     goal_tagged_rate: float | None = None
     distinct_goals_decided_for: int = 0
     spawned: int = 0
+    spawns_suppressed: int = 0
+    """Spawns the duplicate guard refused — a model repeating its spawn payload
+    shows up here rather than as near-identical goals selection thrashes over."""
     selected: int = 0
     progress_events: int = 0
     status_changes: dict[str, int] = Field(default_factory=dict)
@@ -585,6 +588,8 @@ class _Accumulator:
             origin = origin or data.get("origin") or data.get("reason") or "unknown"
             key = str(origin)
             self.goals.spawn_origins[key] = self.goals.spawn_origins.get(key, 0) + 1
+        elif subtype == "spawn_suppressed":
+            self.goals.spawns_suppressed += 1
         elif subtype == "selected":
             self.goals.selected += 1
         elif subtype == "progress":
@@ -991,8 +996,8 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
     )
     lines.append(f"distinct goals   {goals.distinct_goals_decided_for}")
     lines.append(
-        f"spawned {goals.spawned} · selected {goals.selected} · "
-        f"progress {goals.progress_events}"
+        f"spawned {goals.spawned} · suppressed {goals.spawns_suppressed} · "
+        f"selected {goals.selected} · progress {goals.progress_events}"
     )
     lines.extend(_counter_lines("spawn origin", goals.spawn_origins))
     lines.extend(_counter_lines("status changes", goals.status_changes))

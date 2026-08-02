@@ -347,6 +347,61 @@ Pending goals count against `max_active_goals`, so review mode cannot become a
 spawn amplifier while nobody is approving. Approvals and rejections are
 recorded as `goal.status_changed` events with before/after values.
 
+Duplicate spawns are refused in the same layer: a candidate goal whose title —
+or whose title+description body — overlaps a live goal's by
+`goals.duplicate_similarity_threshold` (default 0.6, symmetric word overlap) is
+not created, and the attempt is logged as `goal.spawn_suppressed` carrying the
+rejected candidate, the goal it duplicates and the score. Paused goals count
+here even though their slot is free, so frustration-pausing a goal cannot be
+undone by immediately respawning its twin. Set the threshold above 1.0 to
+disable the guard.
+
+### API bind address — loopback by default
+
+**The Observer API has no authentication.** Whatever can reach the port can
+`POST /api/chat` (speak to the entity as its operator, which is an input the
+entity trusts more than a fetched page), approve or reject goals — the exact
+lever review mode exists to give a human — and `POST /api/config` to change
+drive thresholds and the tick cadence on the running process. There is no
+token, no password and no per-endpoint check; `server.cors_origins` restricts
+browsers only, and `curl` ignores CORS entirely.
+
+So `server.host` defaults to `127.0.0.1`. The default is loopback because the
+alternative is an unauthenticated control surface for an autonomous entity on
+every interface the LXC has, reachable by anything else on those networks —
+and the default should not be the setting that requires a firewall to be safe.
+
+To watch it from another machine, tunnel rather than bind:
+
+```bash
+ssh -N -L 8000:127.0.0.1:8000 prometheus-lxc     # Observer on localhost:8000
+```
+
+If it must bind an interface, bind exactly one — the tailscale address, never
+`0.0.0.0` — and keep the ACL of §2 in front of it:
+
+```yaml
+server:
+  host: "100.x.y.z"      # this node's tailscale address
+  port: 8000
+```
+
+```bash
+prometheus start --host 100.x.y.z        # or, per-run, on the CLI
+```
+
+Startup prints a `WARNING` and logs `[server] API bound to … with no
+authentication` whenever the bind address is not loopback, so an accidental
+exposure is visible in the journal rather than only in a port scan. Verify:
+
+```bash
+ss -ltnp | grep ':8000'    # 127.0.0.1:8000, or the tailnet address — never 0.0.0.0
+```
+
+Note the asymmetry with the vLLM endpoints in §3: those bind the tailnet
+address *and* require an API key, because the entity must reach them across
+the tailnet. Nothing needs to reach the Observer API except the operator.
+
 ---
 
 ## 9. The new risk class: persistent prompt injection
@@ -410,6 +465,8 @@ Before an unattended run:
 - [ ] `safety.rate_limit_enabled: true` and `max_actions_per_hour` is sane for
       the night (§8).
 - [ ] `goals.review_mode` deliberately set — on if nobody is watching (§8, §9).
+- [ ] `server.host` is loopback, or a single tailnet address behind the ACL —
+      never `0.0.0.0`. The API is unauthenticated (§8).
 - [ ] `touch data/STOP` tested end to end: the loop halts, `GET /api/safety`
       reports `halted_by_kill_file: true`, and the log has one
       `safety.kill_file` event.

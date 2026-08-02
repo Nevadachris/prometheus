@@ -212,6 +212,14 @@ def synthetic_events() -> list[dict[str, Any]]:
             state_after={"id": "goal-2", "status": "active", "origin": "heuristic_fallback"},
         ),
         plain_event(
+            "goal.spawn_suppressed", 250,
+            {"goal_id": "goal-2", "reason": "duplicate_of_live_goal",
+             "similarity": 0.83, "threshold": 0.6,
+             "candidate": {"title": "Another fractal generator",
+                           "origin": "llm_structured"}},
+            state_after={"id": "goal-2", "status": "active"},
+        ),
+        plain_event(
             "net_request", 12,
             {"tool": "web_search", "method": "GET",
              "url": "https://api.search.brave.com/res/v1/web/search?q=x",
@@ -290,7 +298,7 @@ class TestReading:
     """A bad log must degrade, never explode."""
 
     def test_reads_every_valid_line(self, synthetic_log: Path) -> None:
-        assert len(list(iter_events(synthetic_log))) == 30
+        assert len(list(iter_events(synthetic_log))) == 31
 
     def test_truncated_final_line_is_skipped_not_fatal(self, tmp_path: Path) -> None:
         path = tmp_path / "partial.jsonl"
@@ -399,6 +407,14 @@ class TestGoalStats:
         assert analysis.goals.selected == 1
         assert analysis.goals.progress_events == 1
         assert analysis.goals.status_changes == {"active->paused": 1}
+
+    def test_suppressed_spawns_are_counted_separately(
+        self, analysis: RunAnalysis,
+    ) -> None:
+        """A refused duplicate is not a spawn, and not invisible either."""
+        assert analysis.goals.spawns_suppressed == 1
+        assert analysis.goals.spawned == 2  # the suppression did not inflate it
+        assert "duplicate_of_live_goal" not in analysis.goals.spawn_origins
 
     def test_spawn_origins_are_provenance(self, analysis: RunAnalysis) -> None:
         assert analysis.goals.spawn_origins == {

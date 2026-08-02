@@ -978,3 +978,129 @@ are a stronger frame precisely because each of them is a property you can go and
 verify in the code. A test in `test_prompt_builder.py` asserts the phrase cannot
 return, and another asserts the prompt contains no "conscious"/"sentient"
 language, because this is the kind of line that gets "improved" back.
+
+---
+
+## Post-phase fixes — API exposure, duplicate goals, attribution, test prerequisites
+
+Four fixes made after Phase 6, outside the phase sequence. They are recorded
+here for the same reason the phase entries are: each is a judgment call that a
+later session could otherwise "simplify" back.
+
+### The API binds loopback by default, because it has no authentication
+
+`server.host` was `0.0.0.0`. The Observer API has no auth of any kind — no
+token, no password, no per-endpoint check — and it is not a read-only surface:
+`POST /api/chat` speaks to the entity as its operator (an input it trusts more
+than a fetched page), the goal approve/reject endpoints are the exact lever
+review mode exists to hand a human, and `POST /api/config` rewrites drive
+thresholds and the tick cadence on the running process. Bound to `0.0.0.0` on
+the LXC, all of that was reachable from every interface the container had. The
+default is now `127.0.0.1`, and the reasoning for making it a *default* rather
+than a documented recommendation is that a default which is only safe when a
+firewall is also correct is not a safe default: containment in this project is
+explicitly layered (`docs/OPERATIONS.md` §2 restricts the LXC's *outbound*
+reach; nothing was restricting inbound), and the layer inside the process is
+the one that cannot be forgotten during a rebuild. Exposure stays possible and
+is a one-line change — `server.host` in `config.yaml` or `prometheus start
+--host` — with OPERATIONS.md §8 recommending an SSH tunnel first and a single
+tailnet address (never `0.0.0.0`) behind the existing ACL second. Because a
+silent exposure is the failure mode that matters, a non-loopback bind now
+prints a `WARNING` at startup and logs `[server] API bound to … with no
+authentication`; `_is_loopback` treats anything unparseable — a hostname, an
+empty string — as exposed, since a spurious warning costs nothing and a missed
+one costs everything. Note the deliberate asymmetry with §3, where vLLM binds
+the tailscale address *and* requires an API key: the entity must reach its
+inference endpoints across the tailnet, but nothing needs to reach the Observer
+API except the operator. CORS was left as it is; `cors_origins` restricts
+browsers, not `curl`, and treating it as access control is how this class of
+hole gets rationalized.
+
+### The duplicate-goal guard lives in `can_spawn`, and needs the candidate to work
+
+The failure mode: a model that keeps returning a similar spawn payload creates
+near-identical goals up to `max_active_goals`, and selection then thrashes
+between them — staleness boosts whichever was NOT just picked, so the tie
+rotates every tick and none of them accumulates the investment that makes a
+goal an object of wanting rather than a title. The guard is a similarity check
+in `can_spawn`, which required extending it: the existing signature
+(`tick_number`, `drives`) is evaluated *before* generation, when there is no
+candidate to compare. So `can_spawn` gained optional `title`/`description`
+arguments and is called twice — once as the pre-generation gate it always was
+("may the entity want something new"), once after generation ("is this a thing
+it already wants"). Keeping both questions in one method was deliberate: a
+separate `is_duplicate` check called from `maybe_spawn_goal` would leave two
+places that decide whether a spawn happens, and the next session to add a
+spawn path would find only one of them.
+
+Similarity is symmetric content-word overlap (Jaccard), not the existing
+directional `word_overlap`. Directional overlap answers "how much of this
+question did that action address", which is right for progress extraction and
+wrong here: a two-word title sits entirely inside a longer unrelated one and
+scores 1.0. `goal_similarity` takes the stronger of two readings — titles
+alone, and the whole title+description body — because two goals sharing a title
+are the same object whatever their prose says, while a reworded title over an
+unchanged description is the same goal with a new label; the body reading also
+covers heuristic-fallback goals, whose title is just the first sentence of
+their description. The threshold is `goals.duplicate_similarity_threshold`,
+default 0.6, matching the 0.6 the progress heuristics already use; above 1.0
+disables the guard, since a fraction cannot reach it.
+
+Three boundary calls. **PAUSED goals count as duplicates** even though their
+slot is deliberately free (Phase 2): without that, the entity would
+frustration-pause a goal and immediately respawn its twin, routing around the
+one mechanism that ends unproductive pursuit. **COMPLETED and ABANDONED goals
+do not** — they are history, not the present, and returning to something once
+finished or given up on weeks later is a real decision, not a duplicate; the
+spawn cooldown already bounds how fast that can happen. **A suppressed spawn
+restarts the spawn cooldown**, which is the least obvious of the three: the
+attempt already cost a structured generation, and without it a model stuck on
+one payload would burn one every think-tick for as long as novelty stayed
+high — trading duplicate goals for a per-tick tax, which is not a fix. The cost
+of that choice is that a false positive delays a legitimate new goal by one
+cooldown; it is bounded, it is logged, and it cannot leave the entity
+objectless, because with no live goals there is nothing to duplicate and the
+bootstrap path is untouched. Suppressions are audited as `goal.spawn_suppressed`
+carrying the rejected candidate, the goal it duplicates and the score, filed
+against the existing goal, and counted by `prometheus analyze` as
+`goals.spawns_suppressed` — so "how often did the model try to want the same
+thing twice" is a run statistic like the forced-action rate, not a grep. It is
+deliberately not folded into `spawned`: a refused duplicate is not a spawn, and
+a guard that quietly makes a run look calmer than it was would be the same
+mistake as reporting an absent statistic as zero.
+
+### `test_spawn_cooldown` was given a second payload, not a weakened assertion
+
+The guard broke exactly one existing test, and how it was fixed matters. The
+test spawned three times from a mock LLM returning one payload, so its third
+spawn was a duplicate. The engineering norms forbid weakening a test to pass;
+the fix therefore keeps every assertion and gives the third attempt a genuinely
+different goal (`SECOND_SPAWN_PAYLOAD`), so the test still measures the
+cooldown and nothing else. That the test needed changing at all is the
+interesting part: it was quietly documenting the old behaviour — that the same
+goal could be spawned repeatedly once the cooldown elapsed — which is the bug.
+
+### Authorship: Sergio Avila, not "Prometheus Community"
+
+`pyproject.toml`'s `authors` and the LICENSE copyright line both named a
+"Prometheus Community" that does not exist. There is one author. The name in a
+LICENSE is the party granting the MIT permissions, so a placeholder there is
+not cosmetic — it makes the grant ambiguous. The example plugin's manifest
+(`plugins/example_plugin/plugin.yaml`) carried the same phantom author and was
+corrected with them: it is the third and last tracked occurrence, and leaving
+one behind would have made the other two look like a partial rename rather
+than a decision.
+
+### The README states what a fresh clone needs before the suite is green
+
+Two prerequisites were folklore. ChromaDB downloads its default embedding model
+(~80 MB of ONNX) the first time a collection is used, so a fresh clone needs
+network once for the memory tests — and the failure without it looks like a
+hang, not a missing dependency. And each Chroma collection holds several file
+descriptors while the suite creates one per temp-directory fixture, so a stock
+`ulimit -n` (256 on macOS, often 1024 on Linux) fails partway through with
+EMFILE, surfacing in whichever unrelated-looking test happens to cross the
+limit. Both are now in the README's Tests section with the `ulimit -n 4096`
+incantation, and `tests/test_docs.py` pins them, because the definition of done
+for the whole engagement begins "from a fresh clone: tests green" and an
+undocumented prerequisite makes that claim false for everyone but its author.
