@@ -1,0 +1,117 @@
+══════════════════════════════════════════════════════════════════════════════
+PROMETHEUS RUN ANALYSIS — logs/events.jsonl
+══════════════════════════════════════════════════════════════════════════════
+events           358 across 18 types
+started          2026-08-02T23:43:37+00:00
+ended            2026-08-03T00:22:36+00:00
+duration         39.0m (2338s)
+ticks            120 (#1–#120), 19.65s/tick
+entities         default
+
+DECISIONS
+────────────
+total            119
+FORCED-ACTION RATE   0.84%  (1/119 circuit_breaker_forced)
+structured           82.35%  (98 model-chosen)
+hardcoded pathways   21  (mechanism-verified, not behavioral — see docs/observations/)
+rate-limited rests   20
+ticks with no decision 1
+  by parse_path:
+    structured                      98  (82.4%)
+    rate_limited_rest               20  (16.8%)
+    circuit_breaker_forced           1  (0.8%)
+  by action:
+    tool_use                        60  (50.4%)
+    web_search                      29  (24.4%)
+    rest                            20  (16.8%)
+    message                          4  (3.4%)
+    web_fetch                        4  (3.4%)
+    execute_code                     1  (0.8%)
+    journal                          1  (0.8%)
+  by trigger:
+    idle                            99
+    drive                           21
+
+GOALS
+────────────
+goal-tagged      78.1% (93 tagged / 26 untagged)
+distinct goals   3
+spawned 3 · suppressed 1 · selected 1 · progress 42
+  spawn origin:
+    llm_structured                   3
+  status changes:
+    pending->active                  1
+
+DRIVES (wall-clock)
+───────────────────
+  autonomy     ▂▃▄▅▆▆▆▆▆▇▇▇████████████████████████████████████████████████  mean 0.89  min 0.10  max 0.95  end 0.95  crossings 1 above≥0.60 37.2m (2231s)
+  competence   ▂▄▅▅▆▆▆▇▇███████▅▄▆▆▇▇▇██████████████████████████████▇▆▆▆▅▆▆  mean 0.85  min 0.10  max 0.95  end 0.75  crossings 2 above≥0.50 36.6m (2198s)
+  curiosity    ▃▅▄▄▂▂▁▁▁▁▁▁▁▁▁▁▁▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁  mean 0.04  min 0.00  max 0.66  end 0.00  crossings 2 above≥0.70 0.0s
+  expression   ▂▇▇████████████▄▂▂▅███████████████████████████████████████▆▅  mean 0.88  min 0.00  max 0.95  end 0.53  crossings 2 above≥0.60 35.2m (2110s)
+  novelty      ▄▆▆▇▆▆▇██▆▇▇█▇▇█▄▅▆▇▆▆█████████▄▄▄▄▄▅▅▇▇▅▆▅▄▃▃▇▇▆▆▅▆▆▄▄███▇▇  mean 0.73  min 0.20  max 0.95  end 0.89  crossings 15 above≥0.65 28.6m (1719s)
+  rest         ▁▂▃▃▄▄▅▆▆▇▇▇▇█████████▂▁▁▁▁▁▁▁▁▁▁▂▂▃▃▃▄▄▄▄▅▅▆▆▇▇▇▇█████████▅  mean 0.56  min 0.00  max 0.95  end 0.56  crossings 2 above≥0.80 18.2m (1094s)
+  social       ▂▅▆▆▇▇▇████████▄▅▇████████████████████████████████████████▆▅  mean 0.90  min 0.20  max 0.95  end 0.50  crossings 2 above≥0.60 36.9m (2212s)
+
+MOOD (continuous — labels are threshold cuts, not measurements)
+───────────────────────────────────────────────────────────────
+  valence    mean +0.132  median +0.109  sd 0.064  range [-0.03, +0.26]  p10 +0.07  p90 +0.21
+  arousal    mean +0.629  median +0.548  sd 0.207  range [+0.30, +1.00]  p10 +0.45  p90 +1.00
+  dominance  mean +0.535  median +0.500  sd 0.041  range [+0.42, +0.60]  p10 +0.50  p90 +0.57
+  discrete   stability 0.99  momentum 0.21  joy 0.09  sadness 0.09
+  mood labels:
+    neutral                         59  (49.2%)
+    energized                       41  (34.2%)
+    contemplative                   13  (10.8%)
+    energized, feeling curious and creative and joyful     2  (1.7%)
+    contemplative, feeling content     2  (1.7%)
+    energized, feeling content       1  (0.8%)
+    energized, feeling surprised     1  (0.8%)
+    energized, feeling content and surprised     1  (0.8%)
+
+TOOLS
+────────────
+uses             60  (92.4/hour)
+failure rate     5.0%  (3 failed / 57 succeeded)
+  web_search         50 uses    0 failed  (0%)
+  web_fetch           6 uses    2 failed  (33%)
+  write_file          3 uses    0 failed  (0%)
+  execute_code        1 uses    1 failed  (100%)
+outbound requests 56
+  duckduckgo.com                   50
+  doi.org                          3
+  www.researchgate.net             2
+  www.frontiersin.org              1
+
+BACKGROUND MIND
+───────────────
+cycles 13 · dreams 9 · consolidations 3 · summaries 0 · identity reflections 0
+knowledge graph  +28 concepts, +19 relations
+episodes compressed 0
+identity mutations 0
+  dream origin:
+    llm_composed                     9
+  consolidation origin:
+    llm_extracted                    3
+
+CONTINUITY
+────────────
+boots 8 (7 resumed from a snapshot)
+snapshots 22 (0 failed) · restores 7 (0 failed)
+  snapshot reason:
+    interval                        10
+    shutdown                         7
+    risky_op                         4
+    kill_file                        1
+  fresh start:
+    no_snapshot                      1
+
+SAFETY & ENDPOINTS
+──────────────────
+rate-limit events 20 · kill-file events 1
+  suppressed:
+    web_search                      19
+    web_fetch                        1
+  kill file:
+    tick                             1
+llm health ok 16 / failed 0 · prewarm ok 16 / failed 0
+
