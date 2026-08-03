@@ -418,6 +418,15 @@ class PromptBuilder:
         actions = goal.get("next_actions") or []
         if actions:
             lines.append(f"Your top planned step: {actions[0]}")
+        # Said at the moment the tool is chosen, because that is where the
+        # substitution happens: F2's entity announced execution and reached for
+        # write_file instead, and nothing ever told it the difference mattered.
+        if goal.get("top_action_demands_execution"):
+            lines.append(
+                "That step has to be RUN — use execute_code or shell. Writing "
+                "a document about it does not complete it and will not be "
+                "recorded as progress on it."
+            )
         questions = goal.get("open_questions") or []
         if questions:
             lines.append(f"Biggest open question: {questions[0]}")
@@ -459,6 +468,15 @@ class PromptBuilder:
         artifacts = goal.get("artifacts") or []
         if artifacts:
             parts.append(f"Artifacts so far: {', '.join(artifacts)}")
+
+        # Existing and working are different facts, and the entity has no
+        # other way to tell them apart about its own output.
+        artifacts_run = goal.get("artifacts_run") or []
+        if artifacts_run:
+            parts.append(
+                f"Of your artifacts, these have actually run: "
+                f"{', '.join(artifacts_run)}"
+            )
 
         invested = goal.get("ticks_invested", 0)
         if invested:

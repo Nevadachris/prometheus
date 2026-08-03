@@ -30,6 +30,7 @@ from prometheus.core.emotions import (
     appraise_action_outcome,
 )
 from prometheus.core.directives import DirectiveAssessment, DirectiveDetector
+from prometheus.core.execution import ran_artifacts
 from prometheus.core.goals import Goal, GoalSystem
 from prometheus.core.identity import Identity
 from prometheus.core.thought import ThoughtGenerator, Thought
@@ -72,6 +73,12 @@ from prometheus.llm.base import LLMProvider
 from prometheus.llm.prompt_builder import PromptBuilder, CognitiveContext
 
 logger = logging.getLogger(__name__)
+
+EXECUTED_ARTIFACT_COMPETENCE = 0.1
+"""Extra competence satisfaction when an execution ran an artifact the entity
+built, on top of the execution's own payout (shell 0.3 / execute_code 0.25).
+A third of an execution: getting your own file to run is the strongest
+competence evidence available from outside, and it is still one action."""
 
 
 class Perception(BaseModel):
@@ -1724,7 +1731,9 @@ class ConsciousnessLoop:
             self._last_tool_success = result.success
 
             # Result-aware drive satisfaction
-            self._satisfy_tool_drives(decision.tool_name, result)
+            self._satisfy_tool_drives(
+                decision.tool_name, result, decision.tool_args,
+            )
 
             # Reset message cooldown on non-message action
             self._consecutive_messages = 0
@@ -1959,7 +1968,12 @@ class ConsciousnessLoop:
         )
         return outcome
 
-    def _satisfy_tool_drives(self, tool_name: str, result: Any) -> None:
+    def _satisfy_tool_drives(
+        self,
+        tool_name: str,
+        result: Any,
+        tool_args: dict[str, Any] | None = None,
+    ) -> None:
         """Satisfy drives based on tool result, with awareness of success/failure.
 
         Successful searches with results get strong curiosity satisfaction.
@@ -1968,6 +1982,14 @@ class ConsciousnessLoop:
         Shell success strongly satisfies competence and autonomy.
         Novel actions (first-time in session) get bonus novelty satisfaction.
         Repeated identical actions get zero novelty satisfaction.
+
+        Competence is paid for work that RAN — `shell` and `execute_code`
+        succeeding, with an extra increment when the execution ran a file the
+        entity built (`core/execution.ran_artifacts`). `write_file` pays
+        expression alone: describing a task used to satisfy the same drive as
+        doing it, for a fraction of the effort, and the entity did the
+        arithmetic (finding F2). Writing itself is untouched — it is still an
+        action, still novel, still expressive.
         """
         from prometheus.tools.base import ToolResult as TR
 
@@ -2014,14 +2036,17 @@ class ConsciousnessLoop:
             self._drives.drives["competence"].satisfy(0.3)
             self._drives.drives["autonomy"].satisfy(0.3)
             self._drives.drives["novelty"].satisfy(novelty_bonus if novelty_bonus else 0.0)
+            self._credit_executed_artifacts(tool_name, tool_args)
 
         elif tool_name == "execute_code":
             self._drives.drives["competence"].satisfy(0.25)
             self._drives.drives["curiosity"].satisfy(0.15)
             if novelty_bonus:
                 self._drives.drives["novelty"].satisfy(novelty_bonus)
+            self._credit_executed_artifacts(tool_name, tool_args)
 
         elif tool_name == "write_file":
+            # Expression, not competence — ACTION_DRIVE_MAP holds that call.
             self._drives.satisfy_action(tool_name)
             # Creating a new file is novel
             if novelty_bonus:
@@ -2031,6 +2056,30 @@ class ConsciousnessLoop:
             self._drives.satisfy_action(tool_name)
             if novelty_bonus:
                 self._drives.drives["novelty"].satisfy(novelty_bonus)
+
+    def _credit_executed_artifacts(
+        self, tool_name: str, tool_args: dict[str, Any] | None,
+    ) -> None:
+        """Extra competence for an execution that ran something the entity built.
+
+        The second key the phase names for competence, after execution
+        success itself. An inline snippet that prints a number is competence;
+        a script the entity wrote earlier and has now got to run is more of
+        it, and it is the one outcome in this architecture that cannot be
+        produced by describing anything. The increment is deliberately small —
+        this is a bonus on top of the execution's own satisfaction, not a
+        second payout — and it is greppable, because a drive moving with no
+        line explaining it is how a mechanism becomes folklore.
+        """
+        ran = ran_artifacts(tool_name, tool_args)
+        if not ran:
+            return
+        self._drives.drives["competence"].satisfy(EXECUTED_ARTIFACT_COMPETENCE)
+        logger.info(
+            "[doing] tick=%d %s ran artifact(s): %s (+%.2f competence)",
+            self._tick_number, tool_name, ", ".join(ran[:3]),
+            EXECUTED_ARTIFACT_COMPETENCE,
+        )
 
     # ── Reflect ───────────────────────────────────────────────────────────
 

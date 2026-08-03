@@ -138,6 +138,19 @@ class GoalStats(BaseModel):
     shows up here rather than as near-identical goals selection thrashes over."""
     selected: int = 0
     progress_events: int = 0
+    actions_withheld: int = 0
+    """Next actions left open because they asked for something to be RUN and
+    the action described it instead — the doing-vs-describing gap, counted."""
+    artifacts_run: int = 0
+    """Runnable files an execution actually executed. The counterpart number:
+    `actions_withheld` measures the substitution, this measures the real
+    thing."""
+    progress_restatements: int = 0
+    """Progress entries whose written payload was the goal's own words handed
+    back, and therefore not read as evidence about the world."""
+    withheld_by_tool: dict[str, int] = Field(default_factory=dict)
+    """Which tool was being used when a step was withheld — `write_file` and
+    `journal` are the expected entries."""
     status_changes: dict[str, int] = Field(default_factory=dict)
     """`from->to` transition counts, e.g. `active->paused`."""
     spawn_origins: dict[str, int] = Field(default_factory=dict)
@@ -653,6 +666,7 @@ class _Accumulator:
             self.goals.selected += 1
         elif subtype == "progress":
             self.goals.progress_events += 1
+            self._consume_goal_progress(data)
         elif subtype == "status_changed":
             before = event.get("state_before")
             after = event.get("state_after")
@@ -660,6 +674,37 @@ class _Accumulator:
             new = (after or {}).get("status", "?") if isinstance(after, dict) else "?"
             key = f"{old}->{new}"
             self.goals.status_changes[key] = self.goals.status_changes.get(key, 0) + 1
+
+    def _consume_goal_progress(self, data: dict[str, Any]) -> None:
+        """Count the doing-vs-describing fields on a `goal.progress` event.
+
+        Read from the event's top-level Phase-D keys with the progress entry as
+        the fallback, so a log written by either shape counts the same. Logs
+        from before Phase D carry neither and report zero — honest, because
+        these are counts of things that happened, not rates computed from an
+        empty sample.
+        """
+        entry = data.get("entry")
+        entry = entry if isinstance(entry, dict) else {}
+
+        def field(name: str) -> list[Any]:
+            value = data.get(name)
+            if not isinstance(value, list):
+                value = entry.get(name)
+            return value if isinstance(value, list) else []
+
+        withheld = field("actions_withheld")
+        if withheld:
+            self.goals.actions_withheld += len(withheld)
+            tool = str(data.get("tool_name") or "unknown")
+            self.goals.withheld_by_tool[tool] = (
+                self.goals.withheld_by_tool.get(tool, 0) + 1
+            )
+        self.goals.artifacts_run += len(field("artifacts_run"))
+
+        evidence = data.get("evidence_path") or entry.get("evidence_path")
+        if evidence == "restatement_excluded":
+            self.goals.progress_restatements += 1
 
     def _consume_directive_event(
         self, event_type: str, data: dict[str, Any],
@@ -1121,6 +1166,13 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
         f"spawned {goals.spawned} · suppressed {goals.spawns_suppressed} · "
         f"selected {goals.selected} · progress {goals.progress_events}"
     )
+    if goals.actions_withheld or goals.artifacts_run or goals.progress_restatements:
+        lines.append(
+            f"doing vs describing: artifacts run {goals.artifacts_run} · "
+            f"steps withheld {goals.actions_withheld} · "
+            f"self-citing writes {goals.progress_restatements}"
+        )
+        lines.extend(_counter_lines("  withheld while using", goals.withheld_by_tool))
     lines.extend(_counter_lines("spawn origin", goals.spawn_origins))
     lines.extend(_counter_lines("status changes", goals.status_changes))
 

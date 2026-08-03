@@ -308,6 +308,24 @@ class GoalsConfig(BaseModel):
     """Selection multiplier applied to the most-invested active goal while the
     competence drive is active — high competence deepens rather than wanders."""
 
+    require_execution_evidence: bool = True
+    """Whether a next action that asks for something to be RUN (it names
+    `execute_code`/`shell`, or its description says run/execute/test/...) can
+    only be closed by a successful execution. The entity used to close such a
+    step by writing a document describing it, which is finding F2 — 14
+    documents, zero executions. False restores the pre-Phase-D behaviour, where
+    any tool match closed any step."""
+
+    restatement_overlap_threshold: float = 0.6
+    """How much of a written payload must already be the goal's own words
+    before that payload stops counting as evidence of progress. The circuit
+    breaker's forced `write_file` builds its content out of the goal's title,
+    questions and next steps, and the progress heuristic then read it back as
+    proof those questions were answered — the goal citing itself. Matches the
+    0.6 the other progress heuristics use; above 1.0 disables the guard. The
+    write still happens, still satisfies expression, and still records a
+    progress entry."""
+
 
 class DirectivesConfig(BaseModel):
     """The directive channel — user instructions that become goals.

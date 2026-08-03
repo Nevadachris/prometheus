@@ -366,6 +366,44 @@ jq -r 'select(.event_type=="tool.fetch_suppressed") | .data.url_key' \
   logs/events.jsonl | sort | uniq -c | sort -rn
 ```
 
+### Writing about a task is not doing it
+
+An earlier run wrote fourteen markdown documents about tasks and executed zero
+programs, narrating imminent execution the whole time. Two mechanisms were
+paying for it: `write_file` satisfied the *competence* drive, the same drive
+running the code would have satisfied, for a fraction of the effort; and the
+goal layer's progress heuristic read the document's own words back as evidence
+that the step it described was finished — which, when the circuit breaker
+builds a document out of the goal's own title and next steps, is a goal citing
+itself.
+
+Both are closed. Writing satisfies expression only; competence is paid for
+`shell`/`execute_code` success, plus a small extra increment when the execution
+ran a file the entity built. A planned step that has to be *run* (it names
+`execute_code`/`shell`, or its description says run/execute/test/benchmark/…)
+stays open until an execution succeeds, and a written payload that is mostly
+the goal's own vocabulary is recorded as writing rather than read as progress.
+The entity is told: its decision prompt says the step has to be run.
+
+None of this stops the entity writing — writes still run, still satisfy
+expression, still record progress and artifacts. Two knobs turn the guards off
+independently: `goals.require_execution_evidence: false` and
+`goals.restatement_overlap_threshold: 1.5` (above 1.0 disables it); both off
+restores the pre-Phase-D behaviour exactly.
+
+```bash
+# steps the entity described instead of running, and what it was using
+jq -r 'select(.event_type=="goal.progress" and (.data.actions_withheld|length)>0)
+       | .data.tool_name' logs/events.jsonl | sort | uniq -c | sort -rn
+
+# the counterpart number: files it actually got to run
+prometheus analyze logs/events.jsonl | grep "doing vs describing"
+```
+
+A run where `steps withheld` climbs while `artifacts run` stays at zero is an
+entity stuck in the describing loop — the same shape as the original finding,
+now visible as a number instead of as fourteen files.
+
 ### Goal review mode
 
 With `goals.review_mode: true`, newly spawned goals start `pending` and never

@@ -252,7 +252,7 @@ rest.
 - `tests/test_honest_feedback.py` (43 tests, incl. all three done-when
   criteria end to end); suite is 1050 green.
 
-### Phase D — Doing vs. describing (F2) [STATUS: NOT STARTED]
+### Phase D — Doing vs. describing (F2) [STATUS: COMPLETE]
 
 The drive-satisfaction and goal-progress paths must distinguish execution
 from documentation. Direction, with exact calibration recorded in
@@ -272,6 +272,29 @@ DECISIONS.md:
 write_files an essay about it" leaves the next_action open and competence
 unsatisfied; the same sequence ending in a successful execute_code closes
 it and satisfies competence.
+
+**State delta:**
+- `prometheus/core/execution.py` is the one definition of doing vs. describing —
+  `EXECUTION_TOOLS` / `DOCUMENTATION_TOOLS`, `demands_execution` (a step whose
+  tool or wording means RUN), `documentation_payload`, and `ran_artifacts`
+  (runnable files a shell invocation or executed code actually ran).
+- Drives: `write_file` / `write` pay expression only (`ACTION_DRIVE_MAP`,
+  `FileWriteTool.drives`); competence is paid for `shell` / `execute_code`
+  success plus `EXECUTED_ARTIFACT_COMPETENCE` (0.1) when the execution ran an
+  artifact — **a measured-mechanism change and a cross-run version confound,
+  flagged in DECISIONS.md**.
+- `record_outcome` separates `claim_text` (did this look finished?) from
+  `evidence_text` (may it close anything?): an execution-demanding step
+  survives a non-execution action (`ProgressEntry.actions_withheld`), and a
+  documentation payload that is ≥`goals.restatement_overlap_threshold` the
+  goal's own words stops being evidence (`evidence_path=restatement_excluded`).
+  `Goal.artifacts_run` is derived from the progress log; both guards have knobs.
+- The entity is told: the decision prompt says a step "has to be RUN", and the
+  goal section separates artifacts from the ones that ran. `prometheus analyze`
+  counts `goals.actions_withheld` / `artifacts_run` / `progress_restatements`;
+  the Observer's Goals panel marks artifacts that ran.
+- `tests/test_doing_vs_describing.py` (85 tests, incl. both done-when sequences
+  end to end); suite is 1135 green.
 
 ### Phase E — Memory and identity hygiene (F5, F6, F7) [STATUS: NOT STARTED]
 

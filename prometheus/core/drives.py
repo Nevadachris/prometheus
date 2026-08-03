@@ -129,7 +129,16 @@ class Drive(BaseModel):
         self.last_updated = time.time()
 
 
-# Maps action categories to the drives they satisfy
+# Maps action categories to the drives they satisfy.
+#
+# Writing pays EXPRESSION, never COMPETENCE — see `core/execution.py` and
+# finding F2. `write_file` and `write` used to pay both, which meant a
+# markdown document about a task satisfied the same drive as the task, for a
+# fraction of the effort. The entity noticed before we did: 14 documents, zero
+# executions, and its own dreams narrating the substitution. Competence is now
+# paid where it can be observed rather than asserted — `shell` and
+# `execute_code` succeeding, plus artifacts that actually ran (the loop's
+# `_satisfy_tool_drives` holds that calibration).
 ACTION_DRIVE_MAP: dict[str, list[str]] = {
     "web_search": ["curiosity", "novelty"],
     "read": ["curiosity", "competence"],
@@ -139,8 +148,8 @@ ACTION_DRIVE_MAP: dict[str, list[str]] = {
     "code": ["competence", "autonomy"],
     "execute_code": ["competence", "curiosity"],
     "journal": ["expression", "rest"],
-    "write": ["expression", "competence"],
-    "write_file": ["expression", "competence"],
+    "write": ["expression"],
+    "write_file": ["expression"],
     "create": ["expression", "autonomy"],
     "explore": ["curiosity", "novelty"],
     "rest": ["rest"],
