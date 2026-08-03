@@ -135,6 +135,17 @@ instead of the hardcoded search query it used to inject. The background mind
 reflects on goal progress, so what the entity pursues shapes what it comes to
 know and who it becomes.
 
+Wanting also has a second source now. Telling the entity to do something in
+chat used to buy exactly one reply — the message reached the response
+generator and nothing routed it into the goal store, so the entity could be
+talked to but not directed. An instruction is now classified (LLM first, a
+conservative heuristic second, the tier recorded on every event) and becomes a
+goal with `origin=user_directive`: it skips the novelty gate the entity's own
+wanting is paced by, keeps the duplicate guard, and carries a decaying
+selection boost so it shapes the *next* tick rather than an eventual one.
+Asking is not overriding — a directive goal competes with the entity's own
+goals, it just starts loud.
+
 The headline metric: the **forced-action rate**, the fraction of decisions with
 `parse_path=circuit_breaker_forced`. It is a number you can compute from any
 run's log (`prometheus analyze`), and driving it toward zero is what "the
@@ -156,6 +167,7 @@ Every subsystem this README mentions, and what is actually wired.
 | Semantic memory (SQLite graph) — written *and* read | **Built** | `memory/semantic.py` |
 | Dreaming — LLM-composed, stored as episodes | **Built** | `memory/dreaming.py` |
 | Goal layer — selection, spawning, pause/abandon, review mode | **Built** | `core/goals.py` |
+| Directive channel — user instructions become goals | **Built** | `core/directives.py`, `core/goals.py` |
 | Self-state persistence (atomic, schema-versioned) | **Built** | `core/self_state.py` |
 | Background mind — dreams, consolidation, identity, summaries | **Built** | `core/background.py` |
 | Identity evolution (interests, values, narrative, trait drift) | **Built** | `core/identity.py` + background |
@@ -245,8 +257,11 @@ When a tick does need to think:
    commands.
 2. **Appraise** — drive-to-emotion mapping, message sentiment, threshold-crossing
    arousal.
-3. **Goals** — possibly spawn a goal; select the one that shapes this tick
-   (drive pressure × goal-drive affinity × staleness × recent valence).
+3. **Goals** — turn any instruction in this tick's messages into a goal
+   (`origin=user_directive`), possibly spawn one from the previous monologue,
+   then select the one that shapes this tick (drive pressure × goal-drive
+   affinity × staleness × recent valence × a decaying boost for what the
+   operator asked for).
 4. **Remember** — query episodic memory with the *goal's* description and open
    questions (plus any new message), re-ranked by mood congruence. With no goal
    and no message, retrieval is skipped rather than run against telemetry.
@@ -343,11 +358,12 @@ entity's state live over a WebSocket:
   discrete emotion intensities, heartbeat and adaptive tick rate
 - **Stream of Consciousness** — the internal monologue as it happens
 - **Goals** — the active goal with its open questions, next actions and
-  artifacts; a valence sparkline per goal; approve/reject controls on pending
-  goals when review mode is on
+  artifacts; a valence sparkline per goal; a badge on every goal you asked for;
+  approve/reject controls on pending goals when review mode is on
 - **Background Mind** — dreams, consolidations and identity mutations
   streaming live, each mutation shown with the episode IDs that motivated it
-- **Chat** — talk to it; replies carry the conversation and its current mood
+- **Chat** — talk to it, or tell it what to do: an instruction becomes a
+  goal it pursues, and the reply names the goal it just created
 - **Memory**, **Activity**, **Identity** — episodic search, action log, and the
   self-model as it currently stands
 
@@ -435,7 +451,8 @@ the example file as commented alternatives.
 
 The other blocks worth knowing: `drives` (per-drive decay, threshold,
 satisfaction rate, weight), `goals` (`max_active_goals`, `review_mode`,
-frustration thresholds), `background` (cadence per phase, `max_trait_drift`),
+frustration thresholds), `directives` (`enabled`, `require_review`,
+`selection_boost`), `background` (cadence per phase, `max_trait_drift`),
 `persistence` (snapshot interval, `fresh_start`), `safety`
 (`max_actions_per_hour`, kill file) and `consciousness` (tick rate bounds,
 `chat_history_turns`).
@@ -454,6 +471,7 @@ prometheus/
 │   │   ├── consciousness.py # the loop
 │   │   ├── drives.py  emotions.py  identity.py
 │   │   ├── goals.py         # the intentionality layer (SQLite)
+│   │   ├── directives.py    # is this message an instruction? (F1)
 │   │   ├── background.py    # the background mind
 │   │   ├── self_state.py    # snapshot / restore
 │   │   ├── safety.py        # rate limiter + kill file
@@ -537,6 +555,7 @@ Two things a fresh clone needs before the suite passes:
 - [x] Safety rails: action rate limiter, kill file, egress audit
 - [x] Run analysis CLI and the observation framework
 - [x] Observer UI: Goals panel and Background Mind feed
+- [x] Directive channel: what you tell it becomes what it pursues
 
 **Next, in rough order**
 

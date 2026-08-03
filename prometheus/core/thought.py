@@ -138,6 +138,53 @@ def _strip_tool_call_syntax(text: str) -> tuple[str, str | None]:
     return cleaned, detected_tool
 
 
+def _normalize_for_match(text: str) -> str:
+    """Lowercase, punctuation-free form for "did the reply say this" checks."""
+    return re.sub(r"[^a-z0-9 ]+", " ", text.lower())
+
+
+def _acknowledge_directives(
+    content: str, directives: list[dict[str, str]] | None,
+) -> tuple[str, str | None]:
+    """Make sure a reply names the goals the message just created.
+
+    The prompt asks the entity to acknowledge them itself, and usually it does.
+    When it does not, one sentence is appended rather than trusted to a
+    generation: F1 is a report about an entity that said "I'm ready to execute
+    the code now" and then did something else, so a reply that hides what was
+    actually created is the same failure told from the operator's side. Which
+    path produced the acknowledgement is recorded on the Thought.
+
+    Returns:
+        `(content, ack_path)` — ack_path is `llm`, `appended`, or None when
+        there was nothing to acknowledge.
+    """
+    if not directives:
+        return content, None
+
+    haystack = _normalize_for_match(content)
+    missing = [
+        d for d in directives
+        if _normalize_for_match(d.get("title", "")).strip()
+        and _normalize_for_match(d["title"]).strip() not in haystack
+    ]
+    if not missing:
+        return content, "llm"
+
+    first = missing[0]
+    titles = ", ".join(f'"{d["title"]}"' for d in missing[:2])
+    extra = len(missing) - 2
+    if extra > 0:
+        titles += f" (and {extra} more)"
+    sentence = (
+        f"I've turned that into a goal: {titles}. "
+        f"First step: {first.get('next_action', 'work out the first step')}."
+    )
+    if first.get("status") == "pending":
+        sentence += " It's waiting for approval before I start."
+    return f"{content.rstrip()}\n\n{sentence}", "appended"
+
+
 class Thought(BaseModel):
     """A single thought in the entity's internal monologue."""
 
@@ -149,6 +196,10 @@ class Thought(BaseModel):
     triggered_by: str = ""  # What perception or drive triggered this thought
     token_usage: dict[str, int] = Field(default_factory=dict)
     tool_intent: str | None = None  # Tool the entity tried to invoke via text
+    directive_ack: str | None = None
+    """How a reply came to name the goal an instruction created: `llm` when the
+    model said it itself, `appended` when the acknowledgement had to be added.
+    None when this reply acknowledged no directive."""
 
 
 class ThoughtGenerator:
@@ -236,6 +287,7 @@ class ThoughtGenerator:
         user_message: str,
         conversation_history: list[dict[str, str]] | None = None,
         max_history_turns: int | None = None,
+        accepted_directives: list[dict[str, str]] | None = None,
     ) -> Thought:
         """Generate a response to a human chat message.
 
@@ -249,12 +301,17 @@ class ThoughtGenerator:
                 first, excluding `user_message` itself.
             max_history_turns: Optional cap on how many of those turns reach
                 the prompt. None sends all of them.
+            accepted_directives: Goals this message just created (`title`,
+                `next_action`, `status`). The reply must name them — an
+                instruction accepted silently is the same experience as an
+                instruction ignored.
 
         Returns:
             A Thought containing the response.
         """
         messages = self._prompt_builder.build_chat_response_prompt(
             context, user_message, conversation_history, max_history_turns,
+            accepted_directives,
         )
         response = await self._llm.generate(messages)
 
@@ -268,6 +325,10 @@ class ThoughtGenerator:
             else:
                 cleaned_content = response.content
 
+        cleaned_content, ack_path = _acknowledge_directives(
+            cleaned_content, accepted_directives,
+        )
+
         return Thought(
             content=cleaned_content,
             thought_type="social",
@@ -277,6 +338,7 @@ class ThoughtGenerator:
             token_usage=response.usage,
             # Store detected tool intent so consciousness loop can act on it
             tool_intent=detected_tool,
+            directive_ack=ack_path,
         )
 
     def _classify_thought(

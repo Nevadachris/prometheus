@@ -26,7 +26,7 @@ plus `goal.spawn_suppressed` for a spawn the duplicate guard refused)
 carrying before/after values and the reasoning or episode IDs that motivated
 it. Per-cycle INFO lines are prefixed `[goal]`. A goal's `origin` is the
 provenance analogue of a decision's `parse_path`: how the goal came to exist
-(`llm_structured` / `heuristic_fallback` / `api`).
+(`llm_structured` / `heuristic_fallback` / `user_directive` / `api`).
 """
 
 from __future__ import annotations
@@ -38,13 +38,16 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 from pydantic import BaseModel, Field
 
-from prometheus.config import GoalsConfig
+from prometheus.config import DirectivesConfig, GoalsConfig
 from prometheus.core.drives import DriveSystem
 from prometheus.llm.base import LLMProvider, Message, MessageRole
+
+if TYPE_CHECKING:  # pragma: no cover — typing only, no runtime import cycle
+    from prometheus.core.directives import DirectiveAssessment
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +84,20 @@ VALID_STATUSES: frozenset[str] = frozenset({
 LIVE_STATUSES: tuple[str, ...] = (
     GoalStatus.ACTIVE, GoalStatus.PAUSED, GoalStatus.PENDING,
 )
+
+
+class GoalOrigin:
+    """How a goal came to exist — the goal layer's `parse_path`.
+
+    One vocabulary, extended rather than paralleled: a directive goal is not a
+    different kind of record with a different flag, it is a goal whose origin
+    happens to be a person.
+    """
+
+    LLM_STRUCTURED = "llm_structured"
+    HEURISTIC = "heuristic_fallback"
+    USER_DIRECTIVE = "user_directive"
+    API = "api"
 
 
 class NextAction(BaseModel):
@@ -146,7 +163,8 @@ class Goal(BaseModel):
     paused_at_tick: int = 0
     origin: str = ""
     """Provenance: how this goal came to exist — the goal-layer analogue of a
-    decision's `parse_path` (llm_structured / heuristic_fallback / api)."""
+    decision's `parse_path`. See `GoalOrigin` (llm_structured /
+    heuristic_fallback / user_directive / api)."""
 
     def recent_valence(self, window: int) -> float:
         """Mean valence of the last `window` outcomes (0.0 with no history)."""
@@ -216,6 +234,9 @@ class GoalSelection(BaseModel):
     staleness_factor: float
     valence_factor: float
     competence_boost: float = 1.0
+    directive_boost: float = 1.0
+    """Multiplier applied to a goal the user asked for, decaying back to 1.0
+    over `directives.boost_horizon_ticks` of investment."""
 
 
 # ── Store ────────────────────────────────────────────────────────────────────
@@ -515,8 +536,13 @@ class GoalSystem:
         llm: LLMProvider | None = None,
         event_logger: Any = None,
         event_bus: Any = None,
+        directives: DirectivesConfig | None = None,
     ) -> None:
         self._config = config
+        # The directive channel's knobs live here because two of them are goal
+        # decisions: whether a directive goal is subject to review mode, and how
+        # hard it outranks self-spawned goals in selection.
+        self._directives = directives or DirectivesConfig()
         self._store = store or GoalStore(config.db_path)
         self._llm = llm
         self._event_logger = event_logger
@@ -730,7 +756,8 @@ class GoalSystem:
         valence_factor = max(0.25, min(1.75, 1.0 + cfg.valence_gain * recent))
 
         boost = cfg.competence_deepen_boost if deepen else 1.0
-        score = alignment * staleness * valence_factor * boost
+        directive_boost = self._directive_boost(goal)
+        score = alignment * staleness * valence_factor * boost * directive_boost
 
         return GoalSelection(
             goal_id=goal.id,
@@ -740,7 +767,28 @@ class GoalSystem:
             staleness_factor=staleness,
             valence_factor=valence_factor,
             competence_boost=boost,
+            directive_boost=directive_boost,
         )
+
+    def _directive_boost(self, goal: Goal) -> float:
+        """How hard a user-directed goal outranks the entity's own wanting.
+
+        The point of the boost is promptness — a directive should shape the next
+        tick rather than queue behind whatever the entity happened to spawn for
+        itself — so it decays with the attention the goal has already had, back
+        to parity over `boost_horizon_ticks` of investment. A permanent boost
+        would be a different claim: that what the operator asked for always
+        matters more than anything the entity wants, forever, which would
+        quietly disable the intentionality layer rather than direct it.
+        """
+        cfg = self._directives
+        if goal.origin != GoalOrigin.USER_DIRECTIVE or cfg.selection_boost <= 1.0:
+            return 1.0
+        horizon = cfg.boost_horizon_ticks
+        if horizon <= 0:
+            return cfg.selection_boost
+        decay = max(0.0, 1.0 - goal.ticks_invested / horizon)
+        return 1.0 + (cfg.selection_boost - 1.0) * decay
 
     async def _reactivate_cooled_paused_goals(self, tick_number: int) -> None:
         """Wake paused goals whose frustration cooldown has elapsed."""
@@ -870,7 +918,11 @@ class GoalSystem:
         if not self.can_spawn(
             tick_number, drives, title=goal.title, description=goal.description,
         ):
-            await self._log_spawn_suppressed(tick_number, goal, thought_content)
+            await self._log_spawn_suppressed(
+                tick_number, goal,
+                motivation={"motivated_by_thought": thought_content[:500]},
+                source="novelty_spawn",
+            )
             self._last_spawn_tick = tick_number
             return None
 
@@ -907,14 +959,29 @@ class GoalSystem:
         return goal
 
     async def _log_spawn_suppressed(
-        self, tick_number: int, candidate: Goal, thought_content: str,
-    ) -> None:
+        self,
+        tick_number: int,
+        candidate: Goal,
+        motivation: dict[str, Any],
+        source: str = "novelty_spawn",
+    ) -> Goal | None:
         """Record a spawn the duplicate guard refused.
 
         The event is filed against the goal that already exists: nothing about
         it changed, but it is the reason the candidate did not become a goal,
         and a log that shows only successful spawns cannot answer "how often
         did the model try to want the same thing twice".
+
+        Args:
+            tick_number: Current consciousness tick.
+            candidate: The goal that was not created.
+            motivation: What motivated the attempt — the monologue for a novelty
+                spawn, the message and its assessment for a directive.
+            source: Which spawn path was refused.
+
+        Returns:
+            The live goal the candidate duplicates, or None when the refusal
+            could not be attributed to one.
         """
         found = self.find_duplicate(candidate.title, candidate.description)
         if found is None:
@@ -922,17 +989,17 @@ class GoalSystem:
             # handlers, so a gate can change between the two `can_spawn` calls.
             # Nothing to attribute the suppression to; say so and move on.
             logger.info(
-                "[goal] spawn refused after generation title=%r origin=%s "
+                "[goal] spawn refused after generation source=%s title=%r origin=%s "
                 "(conditions changed; no duplicate found)",
-                candidate.title[:60], candidate.origin,
+                source, candidate.title[:60], candidate.origin,
             )
-            return
+            return None
 
         existing, score = found
         logger.info(
-            "[goal] spawn suppressed as duplicate similarity=%.2f threshold=%.2f "
-            "candidate=%r origin=%s duplicates id=%s title=%r",
-            score, self._config.duplicate_similarity_threshold,
+            "[goal] spawn suppressed as duplicate source=%s similarity=%.2f "
+            "threshold=%.2f candidate=%r origin=%s duplicates id=%s title=%r",
+            source, score, self._config.duplicate_similarity_threshold,
             candidate.title[:60], candidate.origin, existing.id,
             existing.title[:60],
         )
@@ -943,9 +1010,10 @@ class GoalSystem:
             before=None,
             data={
                 "tick_number": tick_number,
+                "spawn_source": source,
                 "similarity": round(score, 4),
                 "threshold": self._config.duplicate_similarity_threshold,
-                "motivated_by_thought": thought_content[:500],
+                **motivation,
                 "candidate": {
                     "title": candidate.title,
                     "description": candidate.description,
@@ -956,6 +1024,142 @@ class GoalSystem:
                     ],
                 },
             },
+        )
+        return existing
+
+    # ── The directive channel (user instructions become goals) ────────────
+
+    async def spawn_directive_goal(
+        self,
+        assessment: DirectiveAssessment,
+        *,
+        tick_number: int,
+        drives: DriveSystem | None = None,
+    ) -> tuple[Goal | None, str]:
+        """Turn an accepted user instruction into a goal.
+
+        This is the second spawn path in the system, and it deliberately does
+        not reuse `can_spawn`'s gates wholesale — those gates all answer "may
+        the entity want something NEW of its own accord", which is not the
+        question a directive poses:
+
+        - **The novelty gate is bypassed.** The user asking is the reason; a
+          directive that had to wait for the novelty drive to rise would be the
+          F1 defect with extra steps.
+        - **The spawn cooldown is bypassed and not restarted.** It paces the
+          entity's self-spawning; a person is not paced by it, and consuming it
+          here would let one instruction silence the next.
+        - **`max_active_goals` is bypassed.** The cap bounds how many things the
+          entity may want at once, not how many things it may be told. A store
+          that refuses the operator at three goals cannot be directed, which is
+          the whole defect.
+        - **The duplicate guard applies unchanged.** Telling the entity the same
+          thing twice should reinforce one goal, not create a second, and the
+          guard is also what bounds the bypasses above.
+
+        Args:
+            assessment: The accepted classification, carrying the goal content
+                derived from the directive text.
+            tick_number: Current consciousness tick.
+            drives: Live drive system, used only to fill in a motivation when
+                the classifier did not name one.
+
+        Returns:
+            `(goal, outcome)` where outcome is `goal_spawned`,
+            `duplicate_suppressed` or `not_a_directive`.
+        """
+        if not assessment.accepted(self._directives.min_confidence):
+            return None, "not_a_directive"
+
+        candidate = self._goal_from_directive(assessment, drives)
+
+        duplicate = self.find_duplicate(candidate.title, candidate.description)
+        if duplicate is not None:
+            await self._log_spawn_suppressed(
+                tick_number, candidate,
+                motivation={
+                    "motivated_by_message": assessment.message[:500],
+                    "directive": assessment.audit_dict(),
+                },
+                source="user_directive",
+            )
+            return None, "duplicate_suppressed"
+
+        # Review mode is a brake on the entity's own wanting. A directive is the
+        # operator's instruction, so it is exempt unless the operator says
+        # otherwise — see docs/DECISIONS.md.
+        reviewed = self._config.review_mode and self._directives.require_review
+        candidate.status = GoalStatus.PENDING if reviewed else GoalStatus.ACTIVE
+        self._store.save(candidate)
+
+        logger.info(
+            "[goal] directive spawned id=%s title=%r status=%s path=%s "
+            "confidence=%.2f actions=%d criteria=%d",
+            candidate.id, candidate.title[:60], candidate.status,
+            assessment.detection_path, assessment.confidence,
+            len(candidate.next_actions), len(candidate.open_questions),
+        )
+        await self._log_event(
+            "spawned",
+            goal=candidate,
+            reason=GoalOrigin.USER_DIRECTIVE,
+            before=None,
+            data={
+                "tick_number": tick_number,
+                "spawn_source": "user_directive",
+                "motivated_by_message": assessment.message[:500],
+                "directive": assessment.audit_dict(),
+                "review_exempt": self._config.review_mode and not reviewed,
+                "goal": {
+                    "title": candidate.title,
+                    "description": candidate.description,
+                    "motivation": candidate.motivation,
+                    "open_questions": candidate.open_questions,
+                    "next_actions": [
+                        a.model_dump() for a in candidate.next_actions
+                    ],
+                    "status": candidate.status,
+                },
+            },
+        )
+        return candidate, "goal_spawned"
+
+    def _goal_from_directive(
+        self, assessment: DirectiveAssessment, drives: DriveSystem | None,
+    ) -> Goal:
+        """Build (but do not persist) the goal an accepted directive describes.
+
+        Completion criteria become `open_questions`. That is not a rename of
+        convenience: the existing completion rule is "no open questions, no next
+        actions, and at least one success", so the questions list already IS the
+        set of conditions a goal must resolve to be done. A parallel
+        `completion_criteria` field would either duplicate that rule or sit
+        unread, and unread fields are the defect this codebase was built to
+        clear out.
+        """
+        motivation = {
+            name: weight
+            for name, weight in assessment.drives_served.items()
+            if name in KNOWN_DRIVES and weight > 0
+        }
+        if not motivation:
+            # Carrying out a concrete instruction is competence work, and it
+            # came from a person — but what makes a directive win selection is
+            # the boost, not a flattering affinity.
+            motivation = {"competence": 1.0, "social": 0.6}
+            if drives is not None:
+                dominant = drives.get_dominant_drive()
+                if dominant is not None and dominant.name not in motivation:
+                    motivation[dominant.name] = 0.4
+
+        title = assessment.title.strip() or assessment.message[:100].strip()
+        return Goal(
+            title=title[:120] or "Carry out the operator's instruction",
+            description=(assessment.description or assessment.message)[:1000],
+            motivation=motivation,
+            open_questions=list(assessment.completion_criteria),
+            next_actions=assessment.goal_actions(),
+            origin=GoalOrigin.USER_DIRECTIVE,
         )
 
     async def _generate_goal(
@@ -1087,7 +1291,7 @@ class GoalSystem:
             motivation=motivation,
             open_questions=open_questions,
             next_actions=next_actions,
-            origin="llm_structured",
+            origin=GoalOrigin.LLM_STRUCTURED,
         )
 
     def _heuristic_goal(
@@ -1117,7 +1321,7 @@ class GoalSystem:
                     ),
                 ),
             ],
-            origin="heuristic_fallback",
+            origin=GoalOrigin.HEURISTIC,
         )
 
     def _default_motivation(self, drives: DriveSystem) -> dict[str, float]:

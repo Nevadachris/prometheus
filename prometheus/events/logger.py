@@ -236,6 +236,38 @@ class EventLogger:
             entity_id=entity_id,
         )
 
+    async def log_directive_event(
+        self,
+        subtype: str,
+        reason: str,
+        data: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log how one user message was classified by the directive channel.
+
+        Distinct from `goal.spawned`, which records the goal a directive
+        produced: this records the *classification* — every message the entity
+        was told, the verdict, and which tier produced it. Without it, a
+        directive that was never recognized is indistinguishable from one that
+        was recognized and suppressed as a duplicate, and "why did nothing
+        happen when I asked" is exactly the question F1 left unanswerable.
+
+        Args:
+            subtype: "detected" (read as an instruction) or "declined" (read as
+                conversation).
+            reason: Provenance — the detection path that produced the verdict
+                (`llm_structured` / `heuristic_fallback` / `disabled`).
+            data: The assessment, the message, and what became of it
+                (`goal_spawned` / `duplicate_suppressed` / `below_confidence`).
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"directive.{subtype}",
+            data={"reason": reason, **(data or {})},
+            trigger=reason,
+            entity_id=entity_id,
+        )
+
     async def log_background_event(
         self,
         subtype: str,

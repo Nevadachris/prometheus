@@ -23,13 +23,42 @@ const STATUS_ORDER: GoalStatus[] = [
 const ORIGIN_LABELS: Record<string, string> = {
   llm_structured: 'chosen',
   heuristic_fallback: 'fallback',
+  user_directive: 'directed',
   api: 'operator',
 };
+
+const DIRECTIVE_ORIGIN = 'user_directive';
 
 function valenceColor(value: number): string {
   if (value > 0.02) return '#10b981';
   if (value < -0.02) return '#ef4444';
   return '#64748b';
+}
+
+/** Where a goal came from.
+ *
+ * Self-spawned provenance stays a muted footnote — it is a detail about how the
+ * entity generated its own wanting. A goal the operator asked for is a
+ * different kind of object, and reading a Goals panel without being able to see
+ * which goals were assigned is reading the wrong story: it gets a badge.
+ */
+function OriginBadge({ origin }: { origin: string }) {
+  const label = ORIGIN_LABELS[origin] ?? origin;
+  if (origin !== DIRECTIVE_ORIGIN) {
+    return (
+      <span className="text-[10px] text-text-muted font-mono" title={`goal provenance: ${origin}`}>
+        {label}
+      </span>
+    );
+  }
+  return (
+    <span
+      className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded-full border border-accent-purple/40 bg-accent-purple/15 text-accent-purple"
+      title="You asked for this: created from a chat message (origin user_directive)"
+    >
+      ⇥ {label}
+    </span>
+  );
 }
 
 function StatusBadge({ status }: { status: GoalStatus }) {
@@ -120,14 +149,7 @@ function GoalCard({ goal, isActive, reviewMode, busy, onDecide }: GoalCardProps)
             </div>
             <div className="flex items-center gap-2 mt-1 flex-wrap">
               <StatusBadge status={goal.status} />
-              {goal.origin && (
-                <span
-                  className="text-[10px] text-text-muted font-mono"
-                  title={`goal provenance: ${goal.origin}`}
-                >
-                  {ORIGIN_LABELS[goal.origin] ?? goal.origin}
-                </span>
-              )}
+              {goal.origin && <OriginBadge origin={goal.origin} />}
               <span className="text-[10px] text-text-muted">
                 {goal.ticks_invested} cycles
               </span>

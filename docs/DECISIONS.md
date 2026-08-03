@@ -1309,3 +1309,231 @@ error is asking for. The rule that decides membership is whether the failure
 says something reusable about the world — a page that will not load stays not
 loading, a command that errored will error again, a query that found nothing is
 a sentence the entity can simply rewrite.
+
+---
+
+## Build Plan 2 — Phase B — The directive channel
+
+### A directive goal is review-exempt because the asking IS the approval
+
+The phase specifies this outcome and asks for the reasoning, so here it is.
+Review mode exists to put a human between "the entity read something" and "the
+entity now wants something" — its subject is *self-spawned* wanting, seeded by
+a monologue that was itself seeded by whatever the entity happened to perceive
+(which is precisely why `docs/OPERATIONS.md` §9 names it the main mitigation
+for persistent prompt injection). A user directive has none of that
+provenance: it did not come from a page the entity fetched or a thought it had,
+it came from the one party review mode exists to serve. Making that party
+approve their own instruction is not review, it is a second click on the same
+decision — and worse, it reintroduces exactly the F1 failure it was supposed to
+prevent, because between the instruction and the approval the entity carries on
+with its own goal and the operator's request sits in a queue. So a directive
+goal starts ACTIVE even under `goals.review_mode`. The flag for operators who
+want the other behaviour is `directives.require_review`, and its semantics are
+deliberately conjunctive: a directive starts PENDING only when *both*
+`goals.review_mode` and `directives.require_review` are true. A flag that
+turned review on for directives while it was off for everything else would be
+a strange machine — stricter about what it was told than about what it invented
+— so the goal-wide brake stays the master switch and this narrows it. The
+exemption is a real hole in the review-mode story, which is why it is stated
+in OPERATIONS.md §8 and §9 rather than only here, along with the fact that
+nothing but `POST /api/chat` and `enqueue_message` can reach the queue: a
+fetched page cannot use this path, only whoever can reach the API can, and the
+answer to *that* is the loopback bind.
+
+### What a directive bypasses, and the one gate it does not
+
+The phase names two: bypass the novelty spawn gate, keep the duplicate guard.
+Implementing it forced a verdict on the two gates it does not name, and both go
+the same way. `can_spawn` asks one question in four parts — *may the entity want
+something new of its own accord* — and the spawn cooldown ("not too often") and
+`max_active_goals` ("not too many at once") are pacing mechanisms for the
+entity's own appetite, not for the operator's instructions. An entity holding
+three goals that answers "I can't, I'm full" cannot be directed, which is F1
+verbatim; a directive that has to wait out a 20-tick cooldown behind a spawn the
+entity made for itself is F1 with a delay. So `spawn_directive_goal` bypasses
+both, and additionally does **not** advance `_last_spawn_tick` — consuming the
+entity's spawn budget on the operator's behalf would let one instruction
+silence the entity's next self-chosen goal for twenty ticks, which is a strange
+way to pay for being helpful. The duplicate guard is what makes those bypasses
+safe to hold: without a cap, the thing that bounds a stuck or repetitive
+instruction source is that the second identical directive reinforces the first
+goal instead of creating a twin. It uses the same `find_duplicate` /
+`goal_similarity` the novelty path uses (no third similarity function, per the
+Phase-A-era instruction and Phase E's), and a suppressed directive files the
+existing `goal.spawn_suppressed` event with `spawn_source="user_directive"`,
+so the two spawn paths are distinguishable in the log without a second event
+type. `spawn_directive_goal` living on `GoalSystem` beside `maybe_spawn_goal`
+is the same reasoning the duplicate guard was given when it went into
+`can_spawn`: one module decides whether a goal comes into existence, so the
+next session to add a third spawn path finds every gate in one place.
+
+### The selection boost decays, because promptness is the goal and priority is not
+
+"Carries strong selection weight so it shapes the next tick rather than waiting
+its turn" describes a symptom to fix — the directive queuing behind whatever the
+entity was already doing — and the obvious implementation, a permanent
+multiplier, fixes it by breaking something larger. A directive goal that
+outranks everything forever does not direct the intentionality layer, it
+switches it off: every self-spawned goal starves until the directive completes,
+and a directive that never auto-completes (likely, since its completion criteria
+are checked by a deliberately false-negative-biased heuristic) starves them
+permanently. So `directives.selection_boost` (3.0) decays linearly to 1.0 over
+`boost_horizon_ticks` (20) of the goal's *investment* — not its age, because
+what should retire the boost is attention actually spent, not time passing while
+the entity was busy elsewhere. The shape follows from what the boost is for: a
+fresh directive wins selection on the very next tick, and after twenty ticks of
+being worked on it competes on drive affinity, staleness and valence like
+everything else. `boost_horizon_ticks: 0` restores the permanent boost for an
+operator who wants it, and `selection_boost: 1.0` removes the mechanism.
+`GoalSelection` carries `directive_boost` alongside `competence_boost`, so
+every `goal.selected` event says how much of the score was the operator's
+thumb on the scale — a boost that moved selection without appearing in the
+audit trail would make directed runs read as spontaneous ones.
+
+### Completion criteria are the goal's open questions, not a new field
+
+The phase asks that a directive goal derive "its next_actions and completion
+criteria from the directive text". `Goal` has no `completion_criteria` field,
+and adding one meant choosing between two bad outcomes: wire it into completion
+and there are then two mechanisms deciding when a goal is done, or leave it
+unread and this repo — whose founding defect was subsystems written and never
+called — gains a fresh piece of dead wiring in the phase after one that
+hardened against exactly that. The third option is the one taken: the existing
+completion rule (Phase 2) is *no open questions, no next actions, at least one
+success*, which means `open_questions` already IS the list of conditions a goal
+must resolve before it is finished. Criteria go there. The classifier is still
+asked for `completion_criteria` by name, because "what must be true for this to
+be done" and "what do you still need to find out" produce different sentences
+from a model, and the criteria are the better ones for a directive; only the
+storage is shared. The cost is a vocabulary mismatch in the UI, where a
+directive's criteria render under "Open questions" — worth one odd label
+against a second completion path or a dead field. It also inherits the existing
+heuristic's false-negative bias: a criterion closes when ≥60% of its content
+words show up in a successful action's args and output, so a directive goal
+errs toward staying open, which is the right error for a promise made to a
+person.
+
+### Classification is LLM-first, and the heuristic is deliberately narrow
+
+The two-tier shape is the phase's instruction and the codebase's habit
+(decisions, goal spawning, dreams, consolidation). What needed deciding was the
+heuristic's aggressiveness, and the two failure modes are not symmetric. A false
+negative costs one repeated sentence — the entity answers conversationally, the
+operator says it again. A false positive puts an object of pursuit the nobody
+asked for into a SQLite store, gives it a 3× selection boost, and lets it shape
+prompts, retrieval and eventually identity reflection for as long as it lives.
+So tier 2 recognizes exactly two shapes — a leading imperative from a curated
+action-verb set, or a request framing ("can you", "please", "I need you to")
+followed by an action verb — and reads everything else as conversation. `tell`,
+`say`, `explain` and `describe` are deliberately absent from that verb set:
+"tell me about your projects" is a request for an answer, which the entity
+already gives. The gate is one rule for both tiers (`is_directive` AND
+`confidence >= directives.min_confidence`), so raising the knob tightens the
+channel no matter which tier answered, and `detection_path` records which one
+did on every event — this layer's `parse_path`. The LLM tier outranks the
+heuristic completely, including when it *declines* something the heuristic would
+have accepted; a tier-1 answer that tier 2 could veto is not a two-tier defense,
+it is a heuristic with an expensive advisor.
+
+### A payload that does not answer the question is not an answer
+
+`_assessment_from_payload` requires `is_directive` to be a real boolean and
+falls back to the heuristic for anything else — a missing field, a string
+`"yes"`, or a well-formed payload for a different schema. This is stricter than
+the goal-spawn validator it is modelled on, and the extra strictness earns its
+keep in a specific way: several test doubles in this repo dispatch on
+`"title" in schema["properties"]`, and a real provider under a guided-decoding
+failure can return the previous call's shape. Guessing "directive" from a
+payload that was never about directives is how a channel starts inventing goals
+from conversation, and the one thing this channel must never do is manufacture
+wanting nobody asked for. The verdict and the derivation degrade separately,
+which matters: when the model says "directive" but returns no steps, the
+verdict stays the model's (`detection_path=llm_structured`) and only the
+next_actions fall back to the heuristic split — a directive with no steps is a
+directive nobody can act on, and silently discarding the model's judgment
+because its formatting was thin would lose the better half of the answer.
+
+### The reply names the goal, and does so deterministically if the model will not
+
+The phase asks that "the chat reply acknowledges the created goal by title", and
+a prompt instruction alone cannot promise that. It matters more here than a
+missing sentence usually does, because F1's transcript is an entity announcing
+"I'm ready to execute the code now" and then doing something else: from the
+operator's side, a reply that does not say what was actually created is the same
+experience as being ignored. So the prompt asks for the acknowledgement (and
+explicitly forbids claiming execution is happening *inside the reply* — the work
+starts on the next cycle, and saying otherwise is how the original defect read),
+and `_acknowledge_directives` appends one sentence naming the title and the
+first step when the generated reply does not contain the title. Which path
+produced it is recorded on `Thought.directive_ack` (`llm` / `appended`), because
+a repo full of `parse_path` fields should not acquire a silent patch. The match
+is punctuation- and case-insensitive substring containment: a model that
+paraphrases the title gets one redundant sentence, which is a better failure
+than an operator who cannot tell whether their instruction registered.
+
+### Every message assessed gets an event, including the ones declined
+
+`directive.detected` and `directive.declined` are emitted for every user message
+the channel reads, which is one event per chat turn — affordable, because chat
+is operator-driven and rare, and necessary because the question this phase
+exists to make answerable is "I told it to do X and nothing happened". Without
+the decline event, a message classified as conversation, a message below the
+confidence gate, and a message whose goal was suppressed as a duplicate are
+indistinguishable from outside: all three produce a reply and no goal. The
+event carries the verdict, the confidence, the gate it was measured against,
+the detection path, and the outcome (`goal_spawned` / `duplicate_suppressed` /
+`not_a_directive` / `below_confidence`). `prometheus analyze` counts them in a
+`DirectiveStats` section — its own section rather than fields on `GoalStats`,
+because most assessed messages never become goals and folding them in would
+make a chatty night look like a busy goal layer. Old logs contain no
+`directive.*` events and report zeros, which is honest here: these are counts
+of things that happened, not statistics computed from an empty sample (the
+Phase-6 rule about absent statistics applies to rates, and there are none here).
+
+### The classification is not forwarded to the Observer's WebSocket
+
+The Goals panel shows directive provenance — `user_directive` renders as a
+badge rather than the muted footnote the other origins get, because a Goals
+panel that cannot show which goals were assigned is telling the wrong story
+about what the entity is doing. But `directive.*` events are deliberately not
+added to the WebSocket forwarder. A directive that becomes a goal already emits
+`goal.spawned`, which is what refreshes the panel; a directive that is declined
+has no UI that renders it, and adding a stream nothing consumes would be new
+dead wiring in the phase after one whose whole job was closing that class of
+gap. The decline is visible where it belongs: in the JSONL log, in
+`prometheus analyze`, and — for the operator in the moment — in the reply
+itself, which names a goal when one was created and does not when none was.
+
+### Every user message in a tick is assessed, not just the one being answered
+
+Phase 6 decided that the entity answers the *newest* message with the earlier
+ones as context, and reusing that rule here would have been the easy call. It is
+wrong for directives. At a 1–30 second cadence, two messages landing in one tick
+is ordinary — and the case where it happens most is an operator typing quickly,
+which is to say exactly when instructions are arriving. Dropping the earlier one
+would silently lose an instruction, which is the defect. So every message
+normalized to the `user` role is assessed in arrival order, the duplicate guard
+handles the "do X" / "actually do X differently" pair the way it handles any
+near-identical pair, and the reply acknowledges every goal the tick created.
+Messages normalized to `assistant` are skipped entirely: the entity's own words
+replayed into the queue must never be able to direct it, which is both a
+correctness point and a small containment one.
+
+### Observed while testing, left for Phase D: the breaker's write_file closes its own goal
+
+Not a decision so much as a finding worth carrying forward. Driving a directive
+goal end to end — instruction → goal → circuit breaker forces its top
+next_action → `write_file` runs — completed the goal in one action. The cause is
+two pre-existing mechanisms meeting: `forced_action_args("write_file")` builds
+its file content out of the goal's own title, description, open questions and
+next actions, and the Phase-2 progress heuristic then reads that content back as
+evidence, closing every question and action whose words appear in it. The entity
+writes a note *about* the work and the note counts as the work. That is finding
+F2 exactly, and the Phase D bullet that names it ("the progress heuristic must
+not mark an execution-type next_action done via a write_file whose payload is
+prose about the action") is the right place to fix it, so nothing was changed
+here beyond recording that the shortest path to reproducing it is a directive
+goal plus a tripped breaker. The Phase B tests deliberately assert progress and
+valence coupling rather than completion, so they will not have to be weakened
+when that fix lands.

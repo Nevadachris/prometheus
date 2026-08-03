@@ -185,6 +185,42 @@ goals:
   max_pauses_before_abandon: 3        # paused this many times -> abandoned
   competence_deepen_boost: 1.5        # high competence deepens the most-invested goal
 
+# ─── The Directive Channel (what you say becomes what it wants) ──────────────
+# Chat used to be a dead end for intent: the entity replied and went back to
+# whatever it had spawned for itself, so it could be talked to but not directed.
+# A message classified as an INSTRUCTION now becomes a goal with
+# origin="user_directive". Classification is LLM-first with a conservative
+# heuristic fallback, and which tier answered is recorded on every event
+# (directive.detected / directive.declined, reason = the detection path).
+#
+# What a directive goal bypasses, and what it does not: it skips the novelty
+# spawn gate, the spawn cooldown and max_active_goals — all of which bound what
+# the ENTITY may want of its own accord, not what it may be told — but the
+# duplicate guard applies unchanged, so telling it the same thing twice
+# reinforces one goal instead of creating two.
+directives:
+  enabled: true                       # false restores the old behaviour exactly:
+                                      # chat is answered, nothing is spawned
+  require_review: false               # false = the operator asking IS the approval,
+                                      # so a directive goal starts ACTIVE even under
+                                      # goals.review_mode. true = it starts PENDING
+                                      # like any other goal (no effect when
+                                      # goals.review_mode is false)
+  min_confidence: 0.6                 # a message must be classified as an instruction
+                                      # at least this confidently to become a goal;
+                                      # the same gate applies to both tiers
+  selection_boost: 3.0                # selection multiplier so what you asked for
+                                      # shapes the NEXT tick, not an eventual one
+                                      # (1.0 removes the boost)
+  boost_horizon_ticks: 20             # ticks of investment over which that boost
+                                      # decays back to parity — promptness, not
+                                      # permanent priority. 0 = never decays
+  max_next_actions: 4                 # cap on steps derived from one instruction
+  max_completion_criteria: 3          # cap on completion criteria, which are carried
+                                      # as the goal's open_questions (that list is
+                                      # what the completion rule already checks)
+  max_message_chars: 2000             # how much of a message reaches the classifier
+
 # ─── Background Mind (the default-mode network) ──────────────────────────────
 # A second asyncio task with its own LLM handle that runs beside the loop and
 # never inside it. It dreams, distills experience into the knowledge graph,

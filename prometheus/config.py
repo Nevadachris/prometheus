@@ -309,6 +309,57 @@ class GoalsConfig(BaseModel):
     competence drive is active — high competence deepens rather than wanders."""
 
 
+class DirectivesConfig(BaseModel):
+    """The directive channel — user instructions that become goals.
+
+    Chat used to be a dead end for intent: the entity replied and went back to
+    whatever it had spawned for itself, so it could be talked to but not
+    directed. A message classified as an instruction now becomes a goal with
+    `origin="user_directive"`, which bypasses the novelty spawn gate (the user
+    asking IS the reason) but not the duplicate guard.
+    """
+
+    enabled: bool = True
+    """Whether user messages are classified at all. False restores the previous
+    behaviour exactly: chat is answered and nothing is ever spawned from it."""
+
+    require_review: bool = False
+    """Whether a directive goal is subject to `goals.review_mode`. Off by
+    default: the operator asking for something IS the approval, and a directive
+    that waits in a pending queue for the same operator to approve is the F1
+    failure with an extra click. Turn it on when the chat surface is reachable
+    by someone whose instructions should still be reviewed — a directive goal
+    then starts PENDING exactly like a self-spawned one. Has no effect while
+    `goals.review_mode` is false."""
+
+    min_confidence: float = 0.6
+    """A message must be classified as an instruction with at least this
+    confidence to become a goal. The same gate applies to both tiers, so
+    raising it makes the channel stricter no matter which one answered."""
+
+    selection_boost: float = 3.0
+    """Selection multiplier for a directive goal, so what the operator asked for
+    shapes the next tick instead of waiting its turn behind a stale
+    self-spawned goal. 1.0 removes the boost entirely."""
+
+    boost_horizon_ticks: int = 20
+    """Ticks of investment over which the boost decays back to parity. The point
+    of the boost is promptness, not permanent priority: a directive that has
+    already had 20 ticks of the entity's attention should compete on its merits
+    like anything else. 0 makes the boost permanent while the goal lives."""
+
+    max_next_actions: int = 4
+    """Cap on next_actions derived from one directive."""
+
+    max_completion_criteria: int = 3
+    """Cap on completion criteria derived from one directive. Criteria are
+    carried as the goal's open_questions — that list is what the existing
+    completion rule already checks (see docs/DECISIONS.md)."""
+
+    max_message_chars: int = 2000
+    """How much of a message reaches the classifier and the goal description."""
+
+
 class BackgroundConfig(BaseModel):
     """The background mind — a default-mode network on its own cadence.
 
@@ -550,6 +601,7 @@ class PrometheusConfig(BaseModel):
     consciousness: ConsciousnessConfig = Field(default_factory=ConsciousnessConfig)
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
     goals: GoalsConfig = Field(default_factory=GoalsConfig)
+    directives: DirectivesConfig = Field(default_factory=DirectivesConfig)
     background: BackgroundConfig = Field(default_factory=BackgroundConfig)
     persistence: PersistenceConfig = Field(default_factory=PersistenceConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)

@@ -125,7 +125,30 @@ class GoalStats(BaseModel):
     status_changes: dict[str, int] = Field(default_factory=dict)
     """`from->to` transition counts, e.g. `active->paused`."""
     spawn_origins: dict[str, int] = Field(default_factory=dict)
-    """`llm_structured` vs `heuristic_fallback` — the goal layer's provenance."""
+    """`llm_structured` / `heuristic_fallback` / `user_directive` — the goal
+    layer's provenance."""
+
+
+class DirectiveStats(BaseModel):
+    """Whether the entity could be directed, and how it decided.
+
+    Counts are counts, so zero is honest here — a run in which nobody spoke to
+    the entity genuinely had no directives. What would be dishonest is folding
+    a declined message into "detected", so the two verdicts stay separate and
+    every outcome of a detected directive is named.
+    """
+
+    detected: int = 0
+    declined: int = 0
+    goals_spawned: int = 0
+    duplicates_suppressed: int = 0
+    detection_paths: dict[str, int] = Field(default_factory=dict)
+    """`llm_structured` vs `heuristic_fallback` — the directive layer's
+    provenance, counted over every message assessed."""
+
+    outcomes: dict[str, int] = Field(default_factory=dict)
+    """What became of each assessed message (`goal_spawned` /
+    `duplicate_suppressed` / `not_a_directive` / `below_confidence`)."""
 
 
 class DriveTrajectory(BaseModel):
@@ -242,6 +265,7 @@ class RunAnalysis(BaseModel):
     meta: RunMeta = Field(default_factory=RunMeta)
     decisions: DecisionStats = Field(default_factory=DecisionStats)
     goals: GoalStats = Field(default_factory=GoalStats)
+    directives: DirectiveStats = Field(default_factory=DirectiveStats)
     drives: list[DriveTrajectory] = Field(default_factory=list)
     mood: MoodStats = Field(default_factory=MoodStats)
     tools: ToolStats = Field(default_factory=ToolStats)
@@ -386,6 +410,7 @@ class _Accumulator:
         self.meta = RunMeta()
         self.decisions = DecisionStats()
         self.goals = GoalStats()
+        self.directives = DirectiveStats()
         self.mood = MoodStats()
         self.tools = ToolStats()
         self.background = BackgroundStats()
@@ -431,6 +456,8 @@ class _Accumulator:
             self._consume_drive_event(event_type, data)
         elif event_type.startswith("goal."):
             self._consume_goal_event(event_type, event, data)
+        elif event_type.startswith("directive."):
+            self._consume_directive_event(event_type, data)
         elif event_type.startswith("background."):
             self._consume_background_event(event_type, data)
         elif event_type.startswith("identity."):
@@ -613,6 +640,28 @@ class _Accumulator:
             new = (after or {}).get("status", "?") if isinstance(after, dict) else "?"
             key = f"{old}->{new}"
             self.goals.status_changes[key] = self.goals.status_changes.get(key, 0) + 1
+
+    def _consume_directive_event(
+        self, event_type: str, data: dict[str, Any],
+    ) -> None:
+        subtype = event_type.split(".", 1)[1]
+        path = str(data.get("detection_path") or data.get("reason") or "unknown")
+        self.directives.detection_paths[path] = (
+            self.directives.detection_paths.get(path, 0) + 1
+        )
+        outcome = str(data.get("outcome") or "unknown")
+        self.directives.outcomes[outcome] = (
+            self.directives.outcomes.get(outcome, 0) + 1
+        )
+
+        if subtype == "detected":
+            self.directives.detected += 1
+            if outcome == "goal_spawned":
+                self.directives.goals_spawned += 1
+            elif outcome == "duplicate_suppressed":
+                self.directives.duplicates_suppressed += 1
+        elif subtype == "declined":
+            self.directives.declined += 1
 
     def _consume_background_event(self, event_type: str, data: dict[str, Any]) -> None:
         subtype = event_type.split(".", 1)[1]
@@ -805,6 +854,7 @@ class _Accumulator:
         analysis.meta = meta
         analysis.decisions = decisions
         analysis.goals = goals
+        analysis.directives = self.directives
         analysis.mood = mood
         analysis.tools = tools
         analysis.background = self.background
@@ -1026,6 +1076,17 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
     )
     lines.extend(_counter_lines("spawn origin", goals.spawn_origins))
     lines.extend(_counter_lines("status changes", goals.status_changes))
+
+    directives = analysis.directives
+    if directives.detected or directives.declined:
+        heading("DIRECTIVES (what the operator asked for)")
+        lines.append(
+            f"detected {directives.detected} · declined {directives.declined} · "
+            f"goals spawned {directives.goals_spawned} · "
+            f"duplicates suppressed {directives.duplicates_suppressed}"
+        )
+        lines.extend(_counter_lines("detection path", directives.detection_paths))
+        lines.extend(_counter_lines("outcome", directives.outcomes))
 
     heading("DRIVES (wall-clock)")
     if not analysis.drives:
