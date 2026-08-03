@@ -1,0 +1,108 @@
+══════════════════════════════════════════════════════════════════════════════
+PROMETHEUS RUN ANALYSIS — logs/events.jsonl
+══════════════════════════════════════════════════════════════════════════════
+events           236 across 18 types
+started          2026-08-02T23:43:37+00:00
+ended            2026-08-03T00:04:42+00:00
+duration         21.1m (1265s)
+ticks            78 (#1–#78), 16.43s/tick
+entities         default
+
+DECISIONS
+────────────
+total            77
+FORCED-ACTION RATE   1.30%  (1/77 circuit_breaker_forced)
+structured           74.03%  (57 model-chosen)
+hardcoded pathways   20  (mechanism-verified, not behavioral — see docs/observations/)
+rate-limited rests   19
+ticks with no decision 1
+  by parse_path:
+    structured                      57  (74.0%)
+    rate_limited_rest               19  (24.7%)
+    circuit_breaker_forced           1  (1.3%)
+  by action:
+    tool_use                        41  (53.2%)
+    rest                            19  (24.7%)
+    web_search                      15  (19.5%)
+    message                          2  (2.6%)
+  by trigger:
+    idle                            66
+    drive                           12
+
+GOALS
+────────────
+goal-tagged      66.2% (51 tagged / 26 untagged)
+distinct goals   3
+spawned 3 · suppressed 1 · selected 1 · progress 23
+  spawn origin:
+    llm_structured                   3
+  status changes:
+    pending->active                  1
+
+DRIVES (wall-clock)
+───────────────────
+  autonomy     ▂▂▄▄▅▅▆▆▆▆▆▆▆▇▇▇▇▇▇█████████████████████████████████████████  mean 0.86  min 0.10  max 0.95  end 0.95  crossings 1 above≥0.60 19.2m (1153s)
+  competence   ▂▃▅▅▅▆▆▆▆▆▇▇▇▇██████████▆▄▄▄▆▆▆▇▇▇▇█████████████████████████  mean 0.84  min 0.10  max 0.95  end 0.95  crossings 2 above≥0.50 18.7m (1120s)
+  curiosity    ▃▆▄▄▄▂▂▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁  mean 0.06  min 0.00  max 0.66  end 0.00  crossings 2 above≥0.70 0.0s
+  expression   ▂▅▇▇██████████████████▆▄▃▁▂▂▇███████████████████████████████  mean 0.86  min 0.00  max 0.95  end 0.95  crossings 2 above≥0.60 17.2m (1031s)
+  novelty      ▄█▆▆▆▅▆▆▆▇▇██▇▆▇▇▇██▇▇▇█▆▄▅▅▆▇▇▆▆▇██████████████▄▃▄▄▃▄▄▅▅▅▇▇  mean 0.76  min 0.33  max 0.95  end 0.87  crossings 7 above≥0.65 16.2m (972s)
+  rest         ▁▁▂▃▃▃▄▄▄▅▅▆▆▇▇▇▇▇▇▇█████████████▅▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▂▂▂▃▃▃▃▄  mean 0.44  min 0.00  max 0.95  end 0.37  crossings 1 above≥0.80 9.3m (555s)
+  social       ▂▄▆▆▆▆▇▇▇▇████████████▆▄▅▇▇█████████████████████████████████  mean 0.89  min 0.20  max 0.95  end 0.95  crossings 2 above≥0.60 18.9m (1133s)
+
+MOOD (continuous — labels are threshold cuts, not measurements)
+───────────────────────────────────────────────────────────────
+  valence    mean +0.135  median +0.162  sd 0.063  range [-0.03, +0.26]  p10 +0.07  p90 +0.21
+  arousal    mean +0.630  median +0.557  sd 0.201  range [+0.30, +1.00]  p10 +0.46  p90 +1.00
+  dominance  mean +0.538  median +0.575  sd 0.040  range [+0.42, +0.60]  p10 +0.50  p90 +0.57
+  discrete   stability 0.99  momentum 0.22  joy 0.09  sadness 0.08
+  mood labels:
+    neutral                         36  (46.2%)
+    energized                       27  (34.6%)
+    contemplative                    9  (11.5%)
+    energized, feeling curious and creative and joyful     2  (2.6%)
+    contemplative, feeling content     2  (2.6%)
+    energized, feeling content       1  (1.3%)
+    energized, feeling surprised     1  (1.3%)
+
+TOOLS
+────────────
+uses             41  (116.7/hour)
+failure rate     2.4%  (1 failed / 40 succeeded)
+  web_search         37 uses    0 failed  (0%)
+  write_file          3 uses    0 failed  (0%)
+  execute_code        1 uses    1 failed  (100%)
+outbound requests 37
+  duckduckgo.com                   37
+
+BACKGROUND MIND
+───────────────
+cycles 8 · dreams 5 · consolidations 2 · summaries 0 · identity reflections 0
+knowledge graph  +18 concepts, +12 relations
+episodes compressed 0
+identity mutations 0
+  dream origin:
+    llm_composed                     5
+  consolidation origin:
+    llm_extracted                    2
+
+CONTINUITY
+────────────
+boots 5 (4 resumed from a snapshot)
+snapshots 15 (0 failed) · restores 4 (0 failed)
+  snapshot reason:
+    interval                         6
+    risky_op                         4
+    shutdown                         4
+    kill_file                        1
+  fresh start:
+    no_snapshot                      1
+
+SAFETY & ENDPOINTS
+──────────────────
+rate-limit events 19 · kill-file events 1
+  suppressed:
+    web_search                      19
+  kill file:
+    tick                             1
+llm health ok 10 / failed 0 · prewarm ok 10 / failed 0
+

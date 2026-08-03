@@ -151,8 +151,9 @@ class WebSearchTool(BaseTool):
 
         if not results:
             return ToolResult(
-                success=True,
-                output=f"No results found for '{query}'. Try different or simpler search terms.",
+                success=False,
+                error=f"No results found for '{query}'. Try DIFFERENT search terms — repeating this query will fail again.",
+                output="",
                 metadata={"query": query, "count": 0, "source": "brave"},
             )
 
@@ -174,7 +175,7 @@ class WebSearchTool(BaseTool):
         loop = asyncio.get_event_loop()
 
         def _do_search() -> list[dict[str, str]]:
-            from duckduckgo_search import DDGS
+            from ddgs import DDGS
             with DDGS() as ddgs:
                 return list(ddgs.text(query, max_results=self._max_results))
 
@@ -182,8 +183,9 @@ class WebSearchTool(BaseTool):
 
         if not raw_results:
             return ToolResult(
-                success=True,
-                output=f"No results found for '{query}'. Try different or simpler search terms.",
+                success=False,
+                error=f"No results found for '{query}'. Try DIFFERENT search terms — repeating this query will fail again.",
+                output="",
                 metadata={"query": query, "count": 0, "source": "duckduckgo"},
             )
 
@@ -259,4 +261,9 @@ class WebSearchTool(BaseTool):
                 lines.append(f"   {url}")
             lines.append(f"   {desc}")
             lines.append("")
+        lines.append(
+            "NEXT STEP: these are titles and snippets only. To actually learn "
+            "something, use web_fetch on one of the URLs above and read it. "
+            "Do not run this same search again."
+        )
         return "\n".join(lines)

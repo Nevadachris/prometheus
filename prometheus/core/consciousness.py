@@ -225,6 +225,7 @@ class ConsciousnessLoop:
         self._last_decision: Decision | None = None
         self._last_action_result: str | None = None
         self._last_tool_success: bool | None = None
+        self._last_tool_name: str | None = None
 
         # Message queue (from external chat)
         self._message_queue: asyncio.Queue[dict[str, str]] = asyncio.Queue()
@@ -1432,6 +1433,7 @@ class ConsciousnessLoop:
             # Charge the action to the rolling window before it runs, not
             # after: an action that hangs or crashes the process still spent
             # the entity's budget on the world.
+            self._last_tool_name = decision.tool_name
             if decision.tool_name in MEANINGFUL_TOOLS:
                 self._rate_limiter.record(decision.tool_name)
 
@@ -1893,6 +1895,8 @@ class ConsciousnessLoop:
                 expression_active=self._drives.get_drive("expression").is_active,
             ),
             knowledge=self._current_knowledge,
+            last_tool_name=self._last_tool_name,
+            last_action_result=self._last_action_result,
         )
 
     def _calculate_tick_rate(self) -> float:

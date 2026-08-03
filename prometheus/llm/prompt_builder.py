@@ -124,6 +124,7 @@ class PromptBuilder:
 
         user_content = (
             f"Your current thought:\n{thought}\n\n"
+            f"{self._build_last_action_block(context)}"
             f"{active_drives}\n\n"
             f"Available actions:\n{tools_description}\n\n"
             f"Based on your current thought, drives, and emotional state, "
@@ -162,6 +163,20 @@ class PromptBuilder:
             Message(role=MessageRole.SYSTEM, content=system),
             Message(role=MessageRole.USER, content=user_content),
         ]
+
+    @staticmethod
+    def _build_last_action_block(context: dict) -> str:
+        """Surface the previous action's outcome so the decision can react to it."""
+        tool = context.get("last_tool_name")
+        result = context.get("last_action_result")
+        if not tool or not result:
+            return ""
+        return (
+            f"WHAT JUST HAPPENED — your last action was {tool}, which returned:\n"
+            f"{str(result)[:1200]}\n\n"
+            f"React to this. Do NOT repeat the same action with the same arguments.\n"
+            f"If it returned URLs, fetch one. If it failed, try something different.\n\n"
+        )
 
     def build_chat_response_prompt(
         self,
