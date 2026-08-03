@@ -69,55 +69,74 @@ llm:
   # api_key: "${OPENROUTER_API_KEY}"
 
 # ─── Drive System ────────────────────────────────────────────────────────────
+#
+# `decay_rate` builds the drive up per SECOND of wall clock, not per tick — the
+# tick rate varies with arousal (1–30s), so the honest way to read a rate is the
+# time it takes to rebuild from nothing to `threshold`, stated for each drive
+# below. These are the Build Plan 2 Phase E values: the originals were about an
+# order of magnitude faster, and at the cadence real runs actually hit, five of
+# the seven drives sat at the 0.95 hard cap for nearly a whole night while
+# curiosity was dead from tick ~10 (finding F7). Retuning these changes measured
+# behaviour — see docs/DECISIONS.md before comparing runs across that boundary.
 drives:
   curiosity:
     initial_value: 0.3
-    decay_rate: 0.02        # How fast it builds up per tick
+    decay_rate: 0.003       # ~4 min from nothing to urgent
     threshold: 0.7          # When it demands attention
     satisfaction_rate: 0.3  # How much it drops when addressed
     weight: 1.0             # Priority relative to other drives
 
   social:
     initial_value: 0.2
-    decay_rate: 0.01
+    decay_rate: 0.0008      # ~12 min
     threshold: 0.6
     satisfaction_rate: 0.25
     weight: 0.9
 
   competence:
     initial_value: 0.1
-    decay_rate: 0.008
+    decay_rate: 0.001       # ~8 min
     threshold: 0.5
     satisfaction_rate: 0.2
     weight: 0.8
 
   autonomy:
     initial_value: 0.1
-    decay_rate: 0.005
+    decay_rate: 0.0007      # ~14 min
     threshold: 0.6
     satisfaction_rate: 0.2
     weight: 0.7
 
   novelty:
     initial_value: 0.4
-    decay_rate: 0.025
+    decay_rate: 0.0015      # ~7 min
     threshold: 0.65
     satisfaction_rate: 0.35
     weight: 0.9
 
   rest:
     initial_value: 0.0
-    decay_rate: 0.003
+    decay_rate: 0.0008      # ~17 min of activity before rest is urgent
     threshold: 0.8
-    satisfaction_rate: 0.4
+    satisfaction_rate: 0.15 # One REST is a pause, not a night's sleep: at the
+                            # old 0.4 a single rest emptied the drive, so rest
+                            # oscillated between saturated and instantly-satisfied
     weight: 0.6
 
   expression:
     initial_value: 0.2
-    decay_rate: 0.015
+    decay_rate: 0.001       # ~10 min
     threshold: 0.6
     satisfaction_rate: 0.25
     weight: 0.8
+
+  # Fraction of curiosity's satisfaction_rate that a think-tick pays. The
+  # payment is capped at how far curiosity sits ABOVE its threshold, so
+  # rumination discharges urgency but only finding something out (search /
+  # fetch / read / execute) takes curiosity below the line that made it
+  # curious. Paying it unconditionally every tick is what killed the drive.
+  # 0 removes the payment entirely.
+  thinking_curiosity_fraction: 0.3
 
 # ─── Emotional Model ────────────────────────────────────────────────────────
 emotions:
@@ -131,6 +150,18 @@ emotions:
 # ─── Memory Systems ─────────────────────────────────────────────────────────
 memory:
   working_memory_capacity: 10           # Items in active context
+  working_memory_dedupe_threshold: 0.8  # A new item this similar (symmetric
+                                        # content-word overlap — the same
+                                        # reading the duplicate-goal guard
+                                        # uses) to one already held refreshes
+                                        # and boosts it instead of adding a
+                                        # copy. Working memory re-enters the
+                                        # prompt every tick, so repeated
+                                        # thoughts used to occupy several of
+                                        # the ten slots and arrive fresh each
+                                        # time — one of the ways a belief
+                                        # outlived its cause (finding F6).
+                                        # Above 1.0 disables deduplication.
   episodic_db_path: "data/chroma"       # ChromaDB storage path
   semantic_db_path: "data/semantic.db"  # SQLite knowledge graph path
   consolidation_interval: 300.0         # Seconds between consolidation runs
@@ -267,6 +298,18 @@ background:
   max_trait_drift: 0.02               # hard cap per trait per pass
   max_interests_per_pass: 2
   max_values_per_pass: 1              # values are rarer and heavier
+  identity_echo_threshold: 0.8        # A proposed interest / value / narrative
+                                      # this similar to the reflection prompt's
+                                      # own example for that field is refused as
+                                      # an echo of the template rather than a
+                                      # claim about the entity — a live run
+                                      # stored the interest "new interest this
+                                      # experience revealed" and the value "new
+                                      # value" (finding F5). Empty and
+                                      # placeholder text is refused regardless;
+                                      # above 1.0 disables only the similarity
+                                      # reading. Refusals are logged as
+                                      # identity.mutation_rejected.
 
   summary_age_seconds: 3600.0         # only episodes older than this compress
   summary_min_episodes: 30            # below this, no summary pass runs

@@ -141,43 +141,91 @@ class DriveConfig(BaseModel):
     """Configuration for a single drive."""
 
     initial_value: float = 0.0
+
     decay_rate: float = 0.01
+    """How much the drive builds up per SECOND of wall clock, not per tick.
+    The defaults below are calibrated against the cadence real runs actually
+    hit (~18-25s between ticks); the rebuild time each one implies is stated
+    with it."""
+
     threshold: float = 0.7
     satisfaction_rate: float = 0.3
     weight: float = 1.0
 
 
 class DrivesConfig(BaseModel):
-    """Configuration for all drives."""
+    """Configuration for all drives.
+
+    The rates below are the Build Plan 2 Phase E retune (finding F7). The
+    originals were about an order of magnitude faster and, at the cadence real
+    runs measured, every drive reached its threshold within a minute or two of
+    being satisfied and then climbed to the hard cap: three instrumented runs
+    found five drives pinned at 0.95 for nearly their whole duration and
+    curiosity dead from tick ~10 onward. Each rate is now expressed as a
+    wall-clock rebuild time — how long, doing nothing about it, the entity
+    takes to go from nothing to urgent — because the tick rate varies with
+    arousal and a per-tick calibration silently changes shape when it does.
+
+    This is a measured-mechanism change: runs before and after this commit are
+    not comparable on drive values or anything derived from them. See
+    docs/DECISIONS.md and docs/observations/README.md.
+    """
 
     curiosity: DriveConfig = DriveConfig(
-        initial_value=0.3, decay_rate=0.02, threshold=0.7,
+        # ~4 minutes from nothing to urgent: the entity should notice it has
+        # not learned anything on the order of ten ticks, not two.
+        initial_value=0.3, decay_rate=0.003, threshold=0.7,
         satisfaction_rate=0.3, weight=1.0,
     )
     social: DriveConfig = DriveConfig(
-        initial_value=0.2, decay_rate=0.01, threshold=0.6,
+        # ~12 minutes. Nobody is obliged to be there, so wanting contact
+        # should build slowly enough to survive a quiet stretch.
+        initial_value=0.2, decay_rate=0.0008, threshold=0.6,
         satisfaction_rate=0.25, weight=0.9,
     )
     competence: DriveConfig = DriveConfig(
-        initial_value=0.1, decay_rate=0.008, threshold=0.5,
+        # ~8 minutes. Paid only by work that RAN (Phase D), so it must not
+        # rebuild faster than the entity can plausibly run something.
+        initial_value=0.1, decay_rate=0.001, threshold=0.5,
         satisfaction_rate=0.2, weight=0.8,
     )
     autonomy: DriveConfig = DriveConfig(
-        initial_value=0.1, decay_rate=0.005, threshold=0.6,
+        # ~14 minutes — the slowest of the appetites, and the one with the
+        # fewest satisfying actions.
+        initial_value=0.1, decay_rate=0.0007, threshold=0.6,
         satisfaction_rate=0.2, weight=0.7,
     )
     novelty: DriveConfig = DriveConfig(
-        initial_value=0.4, decay_rate=0.025, threshold=0.65,
+        # ~7 minutes. Satisfied mostly by first-time and unrepeated actions,
+        # which get scarcer as a session goes on.
+        initial_value=0.4, decay_rate=0.0015, threshold=0.65,
         satisfaction_rate=0.35, weight=0.9,
     )
     rest: DriveConfig = DriveConfig(
-        initial_value=0.0, decay_rate=0.003, threshold=0.8,
-        satisfaction_rate=0.4, weight=0.6,
+        # ~17 minutes of activity before rest becomes urgent, and one rest is
+        # a pause rather than a night's sleep: at the old 0.4 a single REST
+        # emptied the drive completely, which is why rest oscillated between
+        # saturated and satisfied-instantly instead of cycling.
+        initial_value=0.0, decay_rate=0.0008, threshold=0.8,
+        satisfaction_rate=0.15, weight=0.6,
     )
     expression: DriveConfig = DriveConfig(
-        initial_value=0.2, decay_rate=0.015, threshold=0.6,
+        # ~10 minutes. Writing pays this and nothing else (Phase D).
+        initial_value=0.2, decay_rate=0.001, threshold=0.6,
         satisfaction_rate=0.25, weight=0.8,
     )
+
+    thinking_curiosity_fraction: float = 0.3
+    """Fraction of curiosity's `satisfaction_rate` that a think-tick pays.
+
+    Thinking about something takes the edge off wanting to know — but the
+    entity thinks on nearly every tick, and paying this every tick is what
+    killed curiosity: satisfaction arrives per tick while rebuilding accrues
+    per second, so at any cadence the drive loses. The payment is therefore
+    capped at curiosity's *overshoot* above its threshold (see
+    `ConsciousnessLoop._satisfy_thinking_curiosity`): rumination discharges the
+    urgency of curiosity, and only finding something out reduces curiosity
+    itself. 0 removes the payment entirely."""
 
 
 class EmotionConfig(BaseModel):
@@ -195,6 +243,16 @@ class MemoryConfig(BaseModel):
     """Memory system configuration."""
 
     working_memory_capacity: int = 10
+
+    working_memory_dedupe_threshold: float = 0.8
+    """How similar (symmetric content-word overlap, `core/similarity` — the
+    same reading the duplicate-goal guard uses) a new working-memory item may
+    be to one already held before it refreshes and boosts that item instead of
+    adding a copy. Working memory re-enters the prompt every tick, so a
+    repeated thought used to occupy several of the ten slots and arrive fresh
+    each time, which is one of the ways a belief outlived its cause (finding
+    F6). Above 1.0 disables deduplication, since a fraction cannot reach it."""
+
     episodic_db_path: str = "data/chroma"
     semantic_db_path: str = "data/semantic.db"
     consolidation_interval: float = 300.0
@@ -452,6 +510,16 @@ class BackgroundConfig(BaseModel):
     max_values_per_pass: int = 1
     """Cap on values added per reflection pass — values should be rarer and
     heavier than interests."""
+
+    identity_echo_threshold: float = 0.8
+    """How similar (symmetric content-word overlap, `core/similarity`) a
+    proposed interest, value, narrative or relationship note may be to the
+    reflection prompt's own example text for that field before it is refused as
+    an echo of the template rather than a claim about the entity. A live run
+    stored the interest "new interest this experience revealed" and the value
+    "new value" — the prompt handed straight back (finding F5). Empty and
+    placeholder text is refused regardless of this knob; above 1.0 disables
+    only the similarity reading, since a fraction cannot reach it."""
 
     summary_age_seconds: float = 3600.0
     """Only episodes older than this are candidates for compression."""

@@ -17,8 +17,11 @@ Four rhythms, each on its own cycle count:
   a read path is how this subsystem died the first time.
 - **Identity reflection** — the slowest rhythm. Recent episodes and goal
   progress become interests, values, a revised self-narrative, and trait drift
-  capped hard at ±`max_trait_drift` per pass. Every mutation is a distinct
-  JSONL event citing the episode IDs that motivated it.
+  capped hard at ±`max_trait_drift` per pass. Every mutation is validated
+  before it is applied — placeholder text and echoes of the prompt's own
+  example are refused as `identity.mutation_rejected` (finding F5) — and every
+  applied mutation is a distinct JSONL event citing the episode IDs that
+  motivated it, with before/after values.
 - **Session summaries** — old episodes compressed into summary episodes, their
   full content recorded in the event log before the originals go.
 
@@ -54,7 +57,11 @@ from typing import Any, Iterable
 from pydantic import BaseModel, Field
 
 from prometheus.config import BackgroundConfig
-from prometheus.core.identity import Identity
+from prometheus.core.identity import (
+    IDENTITY_FIELD_HINTS,
+    Identity,
+    validate_identity_text,
+)
 from prometheus.llm.base import LLMProvider, Message, MessageRole
 from prometheus.memory.dreaming import DERIVED_SOURCES, Dream, DreamingEngine
 from prometheus.memory.episodic import Episode, EpisodicMemory
@@ -209,7 +216,8 @@ class BackgroundCognition:
         self._last_cycle: BackgroundCycleReport | None = None
         self._totals: dict[str, int] = {
             "cycles": 0, "dreams": 0, "consolidations": 0,
-            "identity_mutations": 0, "summaries": 0, "failures": 0,
+            "identity_mutations": 0, "identity_rejections": 0,
+            "summaries": 0, "failures": 0,
         }
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
@@ -693,9 +701,16 @@ class BackgroundCognition:
 
         reasoning = str(result.get("reasoning") or "").strip()[:1000]
         mutations: list[IdentityMutation] = []
+        rejections_before = self._totals["identity_rejections"]
 
-        # Interests — cheap and additive.
+        # Interests — cheap and additive, and therefore the easiest field for
+        # the prompt's own example to slip into. Validated first, every time.
         for interest in _clean_strings(result.get("interests"), cfg.max_interests_per_pass):
+            if await self._reject_identity_text(
+                "interest_added", "interests", interest,
+                episode_ids=episode_ids, reasoning=reasoning,
+            ):
+                continue
             if interest in self._identity.interests:
                 continue
             before = list(self._identity.interests)
@@ -708,6 +723,11 @@ class BackgroundCognition:
 
         # Values — rarer and heavier than interests.
         for value in _clean_strings(result.get("values"), cfg.max_values_per_pass):
+            if await self._reject_identity_text(
+                "value_added", "values", value,
+                episode_ids=episode_ids, reasoning=reasoning,
+            ):
+                continue
             if value in self._identity.values:
                 continue
             before = list(self._identity.values)
@@ -718,15 +738,30 @@ class BackgroundCognition:
                 episode_ids=episode_ids, reasoning=reasoning,
             ))
 
-        # Self-narrative — the story that persists across restarts.
+        # Self-narrative — the story that persists across restarts, and the one
+        # field where a placeholder would overwrite something rather than
+        # merely be added.
         narrative = str(result.get("self_narrative") or "").strip()
-        if narrative and narrative != self._identity.self_narrative:
+        narrative_refused = False
+        if narrative:
+            narrative_refused = await self._reject_identity_text(
+                "narrative_updated", "self_narrative", narrative,
+                episode_ids=episode_ids, reasoning=reasoning,
+            )
+        if narrative and not narrative_refused and narrative != self._identity.self_narrative:
             before_narrative = self._identity.self_narrative
             self._identity.update_self_narrative(narrative[:1000])
             mutations.append(await self._record_mutation(
                 "narrative_updated", field="self_narrative",
                 before=before_narrative, after=self._identity.self_narrative,
-                detail="", episode_ids=episode_ids, reasoning=reasoning,
+                # Hard Constraint 5 wants the before/after of every mutation in
+                # the log, and a narrative rewrite used to ship with an empty
+                # `detail` — which is all the Observer feed renders, so the one
+                # mutation that replaces the entity's story about itself was
+                # the one that showed nothing. The values are in
+                # state_before/state_after; this says what moved.
+                detail=_narrative_detail(before_narrative, self._identity.self_narrative),
+                episode_ids=episode_ids, reasoning=reasoning,
             ))
 
         # Trait drift — hard-capped, per trait, per pass.
@@ -767,6 +802,11 @@ class BackgroundCognition:
             relationship = self._identity.get_or_create_relationship("user", "User")
             before_rel = relationship.model_dump()
             note = str(result.get("relationship_note") or "").strip()[:200]
+            if note and await self._reject_identity_text(
+                "interaction_recorded", "relationship_note", note,
+                episode_ids=interaction_ids, reasoning=reasoning,
+            ):
+                note = ""
             if note and note not in relationship.notes:
                 relationship.notes.append(note)
                 relationship.notes = relationship.notes[-10:]
@@ -778,10 +818,12 @@ class BackgroundCognition:
                 episode_ids=interaction_ids, reasoning=reasoning,
             ))
 
+        rejected = self._totals["identity_rejections"] - rejections_before
         self._totals["identity_mutations"] += len(mutations)
         logger.info(
-            "[background] identity reflection mutations=%d episodes=%d kinds=%s",
-            len(mutations), len(episodes),
+            "[background] identity reflection mutations=%d rejected=%d "
+            "episodes=%d kinds=%s",
+            len(mutations), rejected, len(episodes),
             ",".join(sorted({m.kind for m in mutations})) or "-",
         )
         await self._log_event(
@@ -795,6 +837,10 @@ class BackgroundCognition:
                 },
                 "outputs": {
                     "mutations": [m.model_dump() for m in mutations],
+                    # A pass that proposed only placeholders and a pass that
+                    # proposed nothing produce the same (empty) mutation list;
+                    # this is what tells them apart in the log.
+                    "rejected": rejected,
                     "reasoning": reasoning,
                 },
             },
@@ -832,13 +878,7 @@ class BackgroundCognition:
             f"{self._goal_progress_block()}"
             f"What you have recently experienced:\n{lines}\n\n"
             "Reflect and respond with JSON only:\n"
-            '{"interests": ["new interest this experience revealed", ...], '
-            '"values": ["new value", ...], '
-            '"self_narrative": "revised 2-3 sentence first-person narrative", '
-            '"trait_drift": {"openness": 0.01, ...}, '
-            '"user_sentiment": -1.0..1.0, '
-            '"relationship_note": "what you noticed about the person you talk to", '
-            '"reasoning": "why these changes, citing what happened"}\n\n'
+            f"{_identity_json_template()}\n\n"
             "Rules:\n"
             f"- at most {cfg.max_interests_per_pass} interests and "
             f"{cfg.max_values_per_pass} values, and ONLY genuinely new ones\n"
@@ -848,6 +888,8 @@ class BackgroundCognition:
             "- self_narrative must stay recognizably the same entity, revised "
             "by what happened — not a new character\n"
             "- reasoning must point at specific experiences above\n"
+            "- the quoted text above is a description of what to write, NOT "
+            "text to copy: a field echoing it back is rejected and discarded\n"
         )
         return [
             Message(role=MessageRole.SYSTEM, content=system),
@@ -868,6 +910,81 @@ class BackgroundCognition:
                 f"recent feeling {goal.recent_valence(5):+.2f})"
             )
         return "What you have been pursuing:\n" + "\n".join(lines) + "\n\n"
+
+    async def _reject_identity_text(
+        self,
+        kind: str,
+        field: str,
+        value: str,
+        *,
+        episode_ids: list[str],
+        reasoning: str,
+    ) -> bool:
+        """Refuse a mutation whose text says nothing about this entity.
+
+        Finding F5: a reflection pass stored the interest "new interest this
+        experience revealed" and the value "new value" — the prompt's own JSON
+        template handed back — and those strings then rode into every
+        subsequent prompt, snapshot and reflection as evidence about who the
+        entity is. Validation happens BEFORE the mutation is applied, and every
+        refusal is its own `identity.mutation_rejected` event carrying the
+        rejected payload and the reason, so a run's log distinguishes "the
+        model proposed nothing" from "the model proposed junk and was refused".
+
+        This is not a fallback: nothing is substituted for the rejected text,
+        and a pass whose every candidate is refused applies no mutations at all
+        (Build Plan 1 Phase 4's decision that identity reflection fails loudly
+        rather than inventing a self still stands).
+
+        Returns:
+            True when the text was rejected and must not be applied.
+        """
+        reason = validate_identity_text(
+            field, value, hint_threshold=self._config.identity_echo_threshold,
+        )
+        if reason is None:
+            return False
+
+        current = getattr(self._identity, field, None)
+        state = {field: _jsonable(current)} if current is not None else {}
+        logger.warning(
+            "[identity] rejected %s field=%s reason=%s value=%r",
+            kind, field, reason, value[:80],
+        )
+        try:
+            if self._event_logger is not None:
+                await self._event_logger.log_identity_event(
+                    "mutation_rejected",
+                    field=field,
+                    reason="background_identity_reflection",
+                    # Nothing was applied, so before and after are the same
+                    # state — the honest shape for a refusal.
+                    before=state,
+                    after=state,
+                    episode_ids=episode_ids,
+                    data={
+                        "cycle": self._cycle_number,
+                        "mutation_kind": kind,
+                        "rejection_reason": reason,
+                        "rejected_value": value[:200],
+                        "reasoning": reasoning,
+                    },
+                )
+            await self._emit_bus("identity.mutation_rejected", {
+                "kind": "mutation_rejected",
+                "mutation_kind": kind,
+                "field": field,
+                "detail": reason,
+                "rejected": value[:200],
+                "episode_ids": list(episode_ids[:5]),
+                "episode_count": len(episode_ids),
+                "cycle": self._cycle_number,
+                "timestamp": time.time(),
+            })
+        except Exception:
+            logger.exception("[identity] failed to emit mutation_rejected event")
+        self._totals["identity_rejections"] += 1
+        return True
 
     async def _record_mutation(
         self,
@@ -1203,6 +1320,7 @@ class BackgroundCognition:
             mutations = outputs.get("mutations") or []
             payload.update({
                 "mutation_count": len(mutations),
+                "rejected_count": outputs.get("rejected", 0),
                 "kinds": [
                     str(m.get("kind", "")) for m in mutations if isinstance(m, dict)
                 ],
@@ -1237,6 +1355,33 @@ def _clamp(
         return max(low, min(high, float(value)))
     except (TypeError, ValueError):
         return default
+
+
+def _identity_json_template() -> str:
+    """The reflection prompt's response template, rendered from one source.
+
+    The example text for each field comes from `IDENTITY_FIELD_HINTS`, which
+    the validator also reads. Two copies of these strings would drift, and the
+    drift would be silent in the worst direction: the validator would stop
+    recognizing the exact example the prompt is teaching the model to echo —
+    which is how "new interest this experience revealed" ended up stored as an
+    interest (finding F5).
+    """
+    hints = IDENTITY_FIELD_HINTS
+    return (
+        '{"interests": ["' + hints["interests"] + '", ...], '
+        '"values": ["' + hints["values"] + '", ...], '
+        '"self_narrative": "' + hints["self_narrative"] + '", '
+        '"trait_drift": {"openness": 0.01, ...}, '
+        '"user_sentiment": -1.0..1.0, '
+        '"relationship_note": "' + hints["relationship_note"] + '", '
+        '"reasoning": "' + hints["reasoning"] + '"}'
+    )
+
+
+def _narrative_detail(before: str, after: str) -> str:
+    """A one-line description of a self-narrative rewrite for the event/feed."""
+    return f"{len(before)} chars → {len(after)} chars: {after[:120]}"
 
 
 def _clean_strings(raw: Any, cap: int) -> list[str]:

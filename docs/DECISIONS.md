@@ -1884,3 +1884,265 @@ Turning both off restores the pre-Phase-D progress heuristic exactly, which is
 asserted by a test — the guarantee being that this phase added refusals to an
 existing rule rather than replacing it, so the old behaviour is still reachable
 by configuration and can be measured against the new one on the same commit.
+
+---
+
+## Build Plan 2 — Phase E — Memory and identity hygiene
+
+### FLAG: the drive retune is a version confound for cross-run comparisons
+
+Per `docs/observations/README.md`, a cross-run comparison is valid only if the
+measured mechanism did not change between the two pinned commits. **This phase
+changes the most load-bearing mechanism in the architecture.** From this commit
+on: every drive's build-up rate is roughly an order of magnitude slower
+(calibrated as a wall-clock rebuild time — curiosity ~4 minutes from nothing to
+urgent, novelty ~7, competence ~8, expression ~10, social ~12, autonomy ~14,
+rest ~17); `rest.satisfaction_rate` falls from 0.4 to 0.15; the
+above-threshold accumulation factor falls from 0.2 to 0.05; and a think-tick's
+curiosity payment is capped at the drive's overshoot above its own threshold
+instead of being paid unconditionally. Nothing downstream of a drive value is
+comparable across this boundary: not drive means or trajectories, not
+`overall_arousal` (which sets the tick rate, so **wall-clock cadence itself
+changes**), not the mood statistics that read arousal, not goal selection
+(drive pressure × affinity), not the circuit breaker's tool preference (keyed
+on the dominant drive), and not any tool-choice distribution downstream of
+those. A pre-Phase-E night and a post-Phase-E night are two different machines
+and must never be pooled. This is the fourth such boundary in Build Plan 2 —
+Phase C's withheld-rest appraisal was the second, Phase D's competence
+retuning the third — and a paper written from a run after this commit needs all
+four in its header. The one comparison that stays honest is a *replay* of the
+same harness under both tunings, which is why
+`tests/test_memory_identity_hygiene.py` carries `PRE_PHASE_E_DEFAULTS` and runs
+the simulation against it: the old numbers are preserved in code, so the change
+can be measured rather than merely asserted.
+
+### The retune is calibrated in wall-clock rebuild times, because ticks are not a unit
+
+`decay_rate` is documented as "how fast it builds up per tick" and has always
+been per *second* — and the loop's cadence swings between 1s and 30s with
+arousal, which is itself a function of drive values. So the old defaults were
+not merely too fast, they were uncalibrated: nothing in the config said what
+behaviour they were supposed to produce, and the drives that fed arousal moved
+the cadence that fed the drives. Each rate is now stated as the time that drive
+takes to rebuild from nothing to its threshold, in both `config.py` and
+`config.example.yaml`, and `tests/test_memory_identity_hygiene.py` asserts each
+one falls inside its documented band. That makes the calibration reviewable
+without running anything ("should curiosity become urgent after four minutes of
+learning nothing?" is a question a human can answer) and it survives a future
+change to the cadence curve, which a per-tick number would not. The numbers
+themselves were chosen against the measured 18.09s/tick of the archived run and
+validated by simulation, not by intuition.
+
+### `ABOVE_THRESHOLD_RATE_FACTOR` was doing 20% of the job its comment claimed
+
+The constant's comment said it "prevents 1.0 pinning". It does prevent reaching
+1.0 — the hard cap does that anyway — but at 0.2 it merely slowed the approach
+to the 0.95 cap from minutes to tens of minutes, and every archived run shows
+five drives parked there for the night. Once several drives sit at the same cap
+their relative urgency is decided by `weight` and `threshold` alone, forever:
+the dominant drive stops being a fact about what the entity has been doing and
+becomes a constant of the config. At 0.05 a starved drive settles just above
+its own threshold and climbs slowly for hours, so the overshoot stays a
+readable measure of how long something has gone unfed, and drive competition
+keeps producing different answers. This is a change to a module constant rather
+than a config field, deliberately: it is not a per-drive taste knob, it is the
+shape of the accumulation curve, and an operator who wants the old shape has
+`decay_rate` for that.
+
+### Thinking gets a ceiling, not a smaller number
+
+The single mechanism behind "curiosity dead by tick ~10 and never recovering"
+is that a think-tick paid curiosity `satisfaction_rate * 0.3` once per **tick**
+while the drive rebuilds per **second**. That asymmetry cannot be fixed by
+lowering the fraction: whatever the payment, there is a cadence at which it
+exceeds what a second-based rate accrues, and the loop's cadence is not fixed —
+worse, a satisfied drive enters a 60s refractory that cuts its rebuild to 20%,
+so paying every tick keeps the drive permanently refractory and the arithmetic
+is always negative. A smaller number moves the date of death; it does not
+prevent it. So the payment is capped at how far curiosity currently sits
+*above* its threshold: rumination discharges the urgency of being curious, and
+only finding something out — search, fetch, read, execute — takes curiosity
+below the line that made it curious. That is also the honest reading of what
+thinking is, and it rhymes with Phase D: the cheap substitute may relieve the
+pressure, it may not be paid as though it were the thing. The behaviour stayed
+a call to the same `ACTION_DRIVE_MAP["thinking"]` entry rather than being
+deleted (constraint 2), and the fraction became
+`drives.thinking_curiosity_fraction` (default 0.3, unchanged) so an operator
+can remove the payment entirely with 0 without editing code.
+
+### What I did not retune: what a withheld rest pays, and the initial values
+
+Phase C explicitly left two things here. The rest drive is still satisfied by a
+rate-limited REST — the entity really did not act, and a braked stretch really
+is a stretch of not acting; making the brake accumulate tiredness would have
+been a new mechanism rather than a retune, and it would couple containment to
+motivation in a way nothing in the findings asks for. What I did change is the
+amount: `rest.satisfaction_rate` 0.4 → 0.15, because at 0.4 a single REST
+emptied the drive from anywhere, which is precisely the "satisfied-instantly
+and saturated" oscillation F7 names. `initial_value` is likewise untouched for
+every drive: it is where a *cold* boot starts, the entity's real starts are
+restores from the snapshot, and changing it would have altered the boot state
+of every test for no evidence. The visible consequence of the slower rates is
+that a cold boot now spends its first two or three minutes below every
+threshold — perceiving and logging but not thinking, until a drive crosses or a
+message arrives. That is stated in `docs/OPERATIONS.md` §8, because an operator
+watching a fresh boot should not have to wonder whether it is wedged.
+
+### The long-run test simulates three nights, and a control proves it has teeth
+
+The phase asks for "a mocked long-run test asserting no drive pins >0.9 or
+<0.05 for an entire simulated run". Implemented literally that assertion is
+nearly vacuous — one dip anywhere satisfies it — and it is also cheap to pass by
+choosing a flattering action mix. So the harness drives the *real* `DriveSystem`
+through 1200 ticks of three scenarios whose mixes come from the archived run
+(`braked`: the rate limiter turning most attempts into rests, which is what
+run-002 actually was; `productive`; `quiet`), across three seeds, advancing the
+clock with the loop's own arousal-interpolated cadence rather than a convenient
+constant. On top of the literal bar it asserts the two failures F7 actually
+names: no drive above 0.9 for more than 40% of a run (measured: five drives at
+47–89%), and curiosity below 0.05 for less than half of one (measured: 99%).
+The control is `test_the_pre_phase_e_defaults_fail_this_harness`, which runs
+the same simulation against the old rates, the old above-threshold factor and
+the old unconditional think-tick payment, and asserts it fails — reproducing
+the measured mean curiosity of 0.02–0.06 and at least three saturated drives in
+every scenario. Without that control the whole file could pass while measuring
+nothing.
+
+### One Jaccard, in a module neither the goal layer nor memory owns
+
+The phase forbids a third similarity function, which left where to put the
+second and third caller. Importing `text_similarity` from `core/goals.py` into
+`memory/working.py` would have made the memory store depend on the
+intentionality layer for a string helper — a direction nobody would choose on
+purpose and one that makes the goal layer harder to change later. So
+`content_words` / `word_overlap` / `text_similarity` moved verbatim into
+`core/similarity.py`, which imports nothing but `re`, and `core/goals.py`
+imports them straight back under their existing names: every call site, every
+test and `goals.text_similarity` itself are unchanged, and a test asserts the
+goal guard, the identity validator and working memory hold the *same callable*
+rather than three copies that agree today. `goal_similarity` and
+`is_restatement` stayed in `goals.py` — they are compositions that encode
+goal-specific judgment (title-or-body, payload-versus-goal), not general text
+utilities. Noted and deliberately left alone: `memory/semantic.py` has its own
+`_content_words`, a list-returning tokenizer used to score graph recall. It is
+not a similarity function and folding it in would change what the knowledge
+graph returns, which is measured behaviour and not this phase's business.
+
+### The validator lives with identity, and the prompt's examples are one source
+
+The gate belongs to `core/identity.py` rather than to the background mind that
+calls it: what may enter the self-model is a property of the self-model, and
+the next writer of identity — an API endpoint, a later phase — should find the
+rule where the state is, not have to remember that the background mind was
+enforcing it. The load-bearing detail is that the reflection prompt's example
+text for each field is now `IDENTITY_FIELD_HINTS` in that same module, rendered
+into the prompt by `_identity_json_template()` and read by the validator. Two
+copies of those strings would drift, and the drift would be silent in the worst
+possible direction: the validator would quietly stop recognizing the exact
+example the prompt is teaching the model to echo, which is the defect (the live
+run stored `"new interest this experience revealed"` and `"new value"` — the
+template, verbatim). It is the same one-source move Phase C made with
+`TOOL_ARG_EXAMPLES`, for the same reason. The rendered prompt text is
+byte-identical to what it was, plus one new rule line telling the model that
+the quoted text is a description and an echo of it will be discarded.
+
+### A rejection is not a mutation, and says so in three places
+
+`validate_identity_text` returns a reason (`empty` / `too_short` /
+`placeholder` / `echoes_schema_hint` / `template_markup`) rather than a bool,
+because "the model proposed nothing", "the model proposed junk" and "the model
+proposed the template" are three different diagnoses of a background endpoint
+and the log has to tell them apart. Each refusal is its own
+`identity.mutation_rejected` event carrying the rejected text and the reason,
+its `state_before` and `state_after` are deliberately identical (nothing was
+applied — an event implying otherwise would be worse than no event), and
+`prometheus analyze` counts it in `identity_rejections` with per-reason and
+per-field breakdowns, kept strictly apart from `identity_mutations`. Folding
+refusals into the mutation count would make a run that learned nothing about
+itself read as a run that revised itself repeatedly, which is the same mistake
+Phase A's `tools.fetch_suppressed` and the duplicate-goal guard's
+`goals.spawns_suppressed` were each careful not to make. The refusal is not a
+fallback: nothing is substituted, and a pass whose every candidate is refused
+applies no mutations at all, which is Build Plan 1 Phase 4's "identity
+reflection fails loudly rather than inventing a self" still standing.
+
+### The heuristics are narrow on purpose, and the knob only loosens one of them
+
+A false positive here silences a real self-revision, so the rules are the
+smallest set that catches the observed failure: empty or whitespace-only text;
+a normalized match against a curated placeholder set (`n/a`, `todo`, `none`,
+`unchanged`, `new interest`, …); text wrapped entirely in unfilled template
+markup (`<your interest here>`); a self-narrative under 20 characters; and an
+echo of a field hint, measured with the shared Jaccard at
+`background.identity_echo_threshold` (0.8) or matched exactly after
+normalization. The threshold loosens *only* the similarity reading — an exact
+echo and a placeholder are refused however it is set, because a knob that can
+turn off "reject the literal template" is a knob that will eventually be turned
+off. `"new value"` is deliberately absent from the placeholder set even though
+it looks like one: it is the values field's hint verbatim, and letting the echo
+rule own it keeps the reported reason honest about where the text came from. A
+test asserts every hint is refused verbatim, and another asserts the two
+interests and the value that the *same* live run got right still pass.
+
+### The narrative mutation's `detail`, and why the self-narrative can never be empty
+
+`identity.narrative_updated` carried `detail=""`, and `detail` is the only
+field the Observer's feed renders for an identity mutation — so the single
+mutation that replaces the entity's whole story about itself was the one that
+displayed nothing, and the finding read as "the before/after required by Hard
+Constraint 5 is not in the log". The values were in `state_before` /
+`state_after` all along; what was missing was any human-readable trace at the
+surface an operator actually watches. `detail` now names both sides
+(`"210 chars → 240 chars: <the new opening>"`), and the feed additionally
+renders what the narrative used to say. The invariant that makes the
+constraint's "non-empty before/after" a guarantee rather than a hope is that
+the narrative can never *become* empty: `Identity.__init__` always builds one,
+`restore_self_state` only overwrites it with a non-empty value, and the
+validator now refuses an empty or too-short revision — three independent
+places, none of which can be satisfied by an empty string. A test asserts it.
+
+### Working memory dedupes within an item type, and only when there is enough text
+
+Two boundary calls. Only items of the same `item_type` are compared: a
+`thought` about running the analysis script and the `[Action]` record of having
+run it share nearly all their vocabulary while saying opposite things — one is
+an intention, the other is evidence — and merging them would erase the
+distinction Phase D exists to hold. And an item with fewer than three content
+words is never merged, in either direction: Jaccard over one word is binary, so
+any two items sharing their single word score 1.0, and `"Item 1"` / `"Item 2"`
+would read as the same thought. That rule was not designed in the abstract —
+four existing tests failed when the guard first landed, all of them on
+synthetic content whose only distinguishing feature was a digit, and per the
+engineering norms the fix was to make the guard right rather than to weaken the
+tests (which now pass unchanged). The threshold is
+`memory.working_memory_dedupe_threshold` (0.8, per the phase; above 1.0
+disables the mechanism and restores the previous behaviour exactly).
+
+### A merge refreshes, boosts and keeps a repeat count — it does not escalate importance
+
+The surviving item takes the newer phrasing, the *higher* of the two
+importances, and a fresh timestamp, so the thought the entity keeps having
+stays in front of it and survives eviction. What it deliberately does not do is
+add an increment per repeat: an item that grew more important every time it
+recurred would become immortal, which is finding F6 rebuilt inside the fix. The
+item instead carries `repeats` and `first_seen` in its metadata, which ride
+into the self-state snapshot — how long the entity has been circling one idea
+is a fact about the entity, not about the process — and a restored item goes on
+absorbing repeats where it left off. `WorkingMemory` records each merge and the
+loop drains them once per tick into `memory.working_deduped` events rather than
+taking an event bus or callback: working memory is a data structure, and a data
+structure that needs the event system injected to be correct is worse to reuse
+and worse to test. The events are JSONL and `prometheus analyze` only; there is
+no bus forwarding, because no UI renders them and Phase B's rule against adding
+a stream nothing consumes applies.
+
+### A merge is counted as a suppression, and the tick that produced it is unchanged
+
+`prometheus analyze` gains a `MemoryStats` section: `working_merges`, a
+per-item-type breakdown, and the largest repeat count any single item reached —
+which is what turns "the entity narrated execution restrictions for 200+ ticks"
+into a number. Nothing else about the tick changes: the thought was still
+thought, still logged in `consciousness.tick`, still consolidated if it is
+important enough. Old logs contain no `memory.*` events and report zeros, which
+is honest for counts of things that happened (the Phase-6 rule about reporting
+absent statistics as absent applies to rates, and there are none here).

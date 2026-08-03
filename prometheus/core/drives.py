@@ -17,8 +17,17 @@ from prometheus.config import DrivesConfig, DriveConfig
 
 # How many seconds the refractory period lasts after satisfaction
 REFRACTORY_DURATION = 60.0
-# Accumulation rate multiplier when above threshold (prevents 1.0 pinning)
-ABOVE_THRESHOLD_RATE_FACTOR = 0.2
+# Accumulation rate multiplier when above threshold.
+#
+# This is what keeps an unsatisfied drive from parking at the hard cap, and at
+# 0.2 it did not: three instrumented runs found five of the seven drives at
+# 0.95 for nearly their whole duration (finding F7), which makes drive
+# competition constant — the same drive wins every tick, decided by weights
+# rather than by what the entity has and has not been doing. At 0.05 a starved
+# drive climbs about a fifth as fast once it is already urgent, so it settles
+# just above its own threshold and the overshoot stays a readable measure of
+# how long it has gone unfed.
+ABOVE_THRESHOLD_RATE_FACTOR = 0.05
 # Accumulation rate multiplier during refractory period
 REFRACTORY_RATE_FACTOR = 0.2
 # Hard cap on drive values — prevents pinning at 1.0

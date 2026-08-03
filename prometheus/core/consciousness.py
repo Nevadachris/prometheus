@@ -161,6 +161,7 @@ class ConsciousnessLoop:
         # Memory systems
         self._working_memory = working_memory or WorkingMemory(
             capacity=config.memory.working_memory_capacity,
+            dedupe_threshold=config.memory.working_memory_dedupe_threshold,
         )
         self._episodic = episodic_memory or EpisodicMemory(
             db_path=config.memory.episodic_db_path,
@@ -1055,9 +1056,7 @@ class ConsciousnessLoop:
                 item_type="thought",
                 importance=0.6,
             )
-            # Thinking partially satisfies curiosity (30% of normal satisfaction)
-            curiosity = self._drives.get_drive("curiosity")
-            self._drives.satisfy_action("thinking", amount=curiosity.satisfaction_rate * 0.3)
+            self._satisfy_thinking_curiosity()
 
         # 6. DECIDE
         decision = None
@@ -1968,6 +1967,39 @@ class ConsciousnessLoop:
         )
         return outcome
 
+    def _satisfy_thinking_curiosity(self) -> None:
+        """Pay curiosity for a think-tick — but never below its threshold.
+
+        Thinking about something genuinely takes the edge off wanting to know,
+        and this call has always existed. What it could not survive is its own
+        frequency: the payment lands once per *tick* while the drive rebuilds
+        per *second*, so on any tick that thinks — which is nearly all of them
+        once some drive is active — the drive lost ground, and three runs
+        measured curiosity dead from tick ~10 onward and never recovering
+        (finding F7).
+
+        The fix is a ceiling rather than a smaller number, because a smaller
+        number only moves the date of death: the payment is capped at how far
+        curiosity currently sits ABOVE its threshold. Rumination discharges the
+        urgency of curiosity — the entity stops being frantic about it — and
+        only finding something out (search, fetch, read, execute) takes
+        curiosity below the line that made it curious in the first place.
+        Nothing else about the call changed: the same drive, from the same
+        `ACTION_DRIVE_MAP["thinking"]` entry, at the same
+        `drives.thinking_curiosity_fraction` of its satisfaction rate.
+        """
+        curiosity = self._drives.get_drive("curiosity")
+        overshoot = curiosity.value - curiosity.threshold
+        if overshoot <= 0.0:
+            return
+        amount = min(
+            curiosity.satisfaction_rate * self._config.drives.thinking_curiosity_fraction,
+            overshoot,
+        )
+        if amount <= 0.0:
+            return
+        self._drives.satisfy_action("thinking", amount=amount)
+
     def _satisfy_tool_drives(
         self,
         tool_name: str,
@@ -2193,6 +2225,46 @@ class ConsciousnessLoop:
             goal_id=decision.goal_id if decision else self._goals.active_goal_id,
             tool_name=decision.tool_name if decision else None,
             tool_success=self._last_tool_success,
+        )
+        await self._log_working_memory_merges()
+
+    async def _log_working_memory_merges(self) -> None:
+        """Write one event per working-memory item that absorbed a repeat.
+
+        A merge is a suppression — an item the entity produced that never
+        joined its context — so it gets the same treatment every other
+        suppression in this codebase gets: its own JSONL event, countable by
+        `prometheus analyze`, rather than a silently smaller window. The
+        payload carries what recurred, how alike the two were and how many
+        times it has now happened, which is what makes "the entity has been
+        circling the same thought for 200 ticks" a measurable statement
+        (finding F6) instead of something you notice by reading the log.
+        """
+        merges = self._working_memory.drain_merges()
+        if not merges:
+            return
+        for merge in merges:
+            try:
+                await self._event_logger.log(
+                    event_type="memory.working_deduped",
+                    data={
+                        "tick_number": self._tick_number,
+                        "item_type": merge.item_type,
+                        "content": merge.content,
+                        "merged_into": merge.merged_into,
+                        "similarity": merge.similarity,
+                        "repeats": merge.repeats,
+                        "threshold": self._working_memory.dedupe_threshold,
+                        "importance_before": merge.importance_before,
+                        "importance_after": merge.importance_after,
+                    },
+                    trigger="working_memory_add",
+                )
+            except Exception:
+                logger.exception("[working_memory] failed to log a merge event")
+        logger.debug(
+            "[working_memory] tick %d merged %d repeated item(s); %d held",
+            self._tick_number, len(merges), self._working_memory.size,
         )
 
     def _log_tick_summary(

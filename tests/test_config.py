@@ -91,12 +91,15 @@ class TestDefaultConfig:
         assert config.timeout == 30.0
 
     def test_default_drive_config(self) -> None:
+        # The rates are the Phase E retune (finding F7); the rebuild times they
+        # imply are asserted in tests/test_memory_identity_hygiene.py.
         config = DrivesConfig()
         assert config.curiosity.initial_value == 0.3
-        assert config.curiosity.decay_rate == 0.02
+        assert config.curiosity.decay_rate == 0.003
         assert config.curiosity.threshold == 0.7
         assert config.rest.initial_value == 0.0
-        assert config.rest.decay_rate == 0.003
+        assert config.rest.decay_rate == 0.0008
+        assert config.thinking_curiosity_fraction == 0.3
 
     def test_default_emotion_config(self) -> None:
         config = EmotionConfig()
@@ -145,7 +148,7 @@ class TestDefaultConfig:
     def test_full_default_config(self) -> None:
         config = PrometheusConfig()
         assert config.llm.provider == "anthropic"
-        assert config.drives.curiosity.decay_rate == 0.02
+        assert config.drives.curiosity.decay_rate == 0.003
         assert config.identity.name == "Prometheus"
 
 
@@ -161,7 +164,7 @@ class TestLoadConfig:
         assert config.llm.provider == "ollama"
         assert config.llm.model == "llama3.1"
         # Defaults still work
-        assert config.drives.curiosity.decay_rate == 0.02
+        assert config.drives.curiosity.decay_rate == 0.003
 
     def test_load_full_config(self, tmp_path: Path) -> None:
         config_data = {
