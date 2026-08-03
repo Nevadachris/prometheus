@@ -296,7 +296,7 @@ it and satisfies competence.
 - `tests/test_doing_vs_describing.py` (85 tests, incl. both done-when sequences
   end to end); suite is 1135 green.
 
-### Phase E — Memory and identity hygiene (F5, F6, F7) [STATUS: NOT STARTED]
+### Phase E — Memory and identity hygiene (F5, F6, F7) [STATUS: COMPLETE]
 
 1. Identity reflection validates mutations before applying: reject values
    that echo schema field descriptions, are placeholders, or are
@@ -319,6 +319,31 @@ it and satisfies competence.
 **Done when:** placeholder mutations are rejected with events; the
 duplicate working-memory test passes; the long-run drive test passes;
 DECISIONS.md carries the confound flag.
+
+**State delta:**
+- `core/identity.validate_identity_text` gates every mutation before it is applied
+  (empty / too_short / placeholder / echoes_schema_hint / template_markup, the
+  last measured against `IDENTITY_FIELD_HINTS` — now the one source the reflection
+  prompt renders its example text from). Refusals are `identity.mutation_rejected`
+  events carrying the payload, the reason and an unchanged before/after; reflection
+  still raises rather than falling back; `narrative_updated` now carries a non-empty
+  `detail`, and the narrative can never become empty.
+- `WorkingMemory.add` merges an item ≥`memory.working_memory_dedupe_threshold`
+  (0.8; >1.0 disables) similar to one held of the same `item_type`, refreshing it,
+  taking the higher importance and counting `repeats`/`first_seen` into the snapshot;
+  items under three content words are never merged; the loop drains each merge into
+  a `memory.working_deduped` event.
+- `core/similarity.py` is the one Jaccard — `goals.py` imports it back unchanged, and
+  identity validation and working memory read the same callable.
+- Drives retuned to wall-clock rebuild times (curiosity ~4min … rest ~17min),
+  `rest.satisfaction_rate` 0.4→0.15, `ABOVE_THRESHOLD_RATE_FACTOR` 0.2→0.05, and a
+  think-tick's curiosity payment is capped at its overshoot
+  (`drives.thinking_curiosity_fraction`) — **a measured-mechanism change and a
+  cross-run version confound, FLAGGED prominently in DECISIONS.md**.
+- `prometheus analyze` gained `identity_rejections` and a `MemoryStats` section;
+  `tests/test_memory_identity_hygiene.py` (99 tests, incl. a 3-scenario × 3-seed
+  1200-tick drive simulation and a control proving the pre-Phase-E numbers fail it);
+  suite is 1234 green.
 
 ### Phase F — Operational quality of life [STATUS: NOT STARTED]
 

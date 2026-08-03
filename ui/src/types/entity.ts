@@ -227,11 +227,16 @@ export interface BackgroundEntry {
   relationsAdded?: number;
   episodeCount?: number;
   mutationCount?: number;
+  /** Proposed mutations refused before they were applied (placeholder text, or
+   *  the reflection prompt's own example handed back). */
+  rejectedCount?: number;
   kinds?: string[];
   field?: string;
   detail?: string;
   before?: unknown;
   after?: unknown;
+  /** The text a refused mutation tried to write into the self-model. */
+  rejected?: string;
   episodeIds?: string[];
   phase?: string;
   error?: string;

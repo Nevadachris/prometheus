@@ -260,6 +260,30 @@ class BackgroundStats(BaseModel):
     """Net drift applied per trait across the run — identity's slowest, least
     reversible movement, summed from the mutation events' before/after values."""
 
+    identity_rejections: int = 0
+    """Proposed mutations refused before they were applied — placeholder text,
+    or the reflection prompt's own example handed back (finding F5). Counted
+    apart from `identity_mutations`, because a refusal changed nothing: folding
+    it in would make a run that learned nothing about itself look like a run
+    that revised itself repeatedly."""
+
+    identity_rejections_by_reason: dict[str, int] = Field(default_factory=dict)
+    identity_rejections_by_field: dict[str, int] = Field(default_factory=dict)
+
+
+class MemoryStats(BaseModel):
+    """What the memory stores refused, merged or compressed on the fly."""
+
+    working_merges: int = 0
+    """Working-memory adds absorbed by an item already held — the entity having
+    the same thought again. Zero on runs written before the dedupe existed,
+    which is honest: these are counts of things that happened, not a rate
+    computed from an empty sample."""
+
+    working_merges_by_type: dict[str, int] = Field(default_factory=dict)
+    working_max_repeats: int = 0
+    """The most times any single item recurred — how hard the entity circled."""
+
 
 class ContinuityStats(BaseModel):
     """Whether the self survived its restarts (Phase 1's provenance fields)."""
@@ -299,6 +323,7 @@ class RunAnalysis(BaseModel):
     mood: MoodStats = Field(default_factory=MoodStats)
     tools: ToolStats = Field(default_factory=ToolStats)
     background: BackgroundStats = Field(default_factory=BackgroundStats)
+    memory: MemoryStats = Field(default_factory=MemoryStats)
     continuity: ContinuityStats = Field(default_factory=ContinuityStats)
     safety: SafetyStats = Field(default_factory=SafetyStats)
     warnings: list[str] = Field(default_factory=list)
@@ -443,6 +468,7 @@ class _Accumulator:
         self.mood = MoodStats()
         self.tools = ToolStats()
         self.background = BackgroundStats()
+        self.memory = MemoryStats()
         self.continuity = ContinuityStats()
         self.safety = SafetyStats()
         self.warnings: list[str] = []
@@ -497,6 +523,8 @@ class _Accumulator:
             self._consume_self_state_event(event_type, data)
         elif event_type.startswith("safety."):
             self._consume_safety_event(event_type, data)
+        elif event_type.startswith("memory."):
+            self._consume_memory_event(event_type, data)
         elif event_type.startswith("tool."):
             self._consume_tool_event(event_type, data)
         elif event_type == "net_request":
@@ -784,6 +812,21 @@ class _Accumulator:
         self, event_type: str, event: dict[str, Any], data: dict[str, Any],
     ) -> None:
         kind = event_type.split(".", 1)[1]
+        # A rejection is not a mutation: nothing was applied, and counting it
+        # as one would report a run that refused junk as a run that revised
+        # itself. It gets its own counters instead.
+        if kind == "mutation_rejected":
+            self.background.identity_rejections += 1
+            reason = str(data.get("rejection_reason") or "unknown")
+            field = str(data.get("field") or "unknown")
+            self.background.identity_rejections_by_reason[reason] = (
+                self.background.identity_rejections_by_reason.get(reason, 0) + 1
+            )
+            self.background.identity_rejections_by_field[field] = (
+                self.background.identity_rejections_by_field.get(field, 0) + 1
+            )
+            return
+
         self.background.identity_mutations += 1
         self.background.identity_mutations_by_kind[kind] = (
             self.background.identity_mutations_by_kind.get(kind, 0) + 1
@@ -854,6 +897,24 @@ class _Accumulator:
                 self.tools.fetch_suppressed_by_url[url] = (
                     self.tools.fetch_suppressed_by_url.get(url, 0) + 1
                 )
+
+    def _consume_memory_event(self, event_type: str, data: dict[str, Any]) -> None:
+        """Memory-layer merges: items the entity produced that never joined its
+        context because it was already holding them."""
+        subtype = event_type.split(".", 1)[1]
+        if subtype != "working_deduped":
+            return
+        self.memory.working_merges += 1
+        item_type = data.get("item_type")
+        if isinstance(item_type, str) and item_type:
+            self.memory.working_merges_by_type[item_type] = (
+                self.memory.working_merges_by_type.get(item_type, 0) + 1
+            )
+        repeats = data.get("repeats")
+        if isinstance(repeats, int):
+            self.memory.working_max_repeats = max(
+                self.memory.working_max_repeats, repeats,
+            )
 
     def _consume_net_request(self, data: dict[str, Any]) -> None:
         self.tools.net_requests += 1
@@ -940,6 +1001,7 @@ class _Accumulator:
         analysis.mood = mood
         analysis.tools = tools
         analysis.background = self.background
+        analysis.memory = self.memory
         analysis.continuity = self.continuity
         analysis.safety = self.safety
         analysis.drives = self._build_trajectories()
@@ -1275,8 +1337,15 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
     lines.append(
         f"episodes compressed {background.episodes_compressed}"
     )
-    lines.append(f"identity mutations {background.identity_mutations}")
+    lines.append(
+        f"identity mutations {background.identity_mutations}"
+        + (
+            f" · rejected {background.identity_rejections}"
+            if background.identity_rejections else ""
+        )
+    )
     lines.extend(_counter_lines("mutations", background.identity_mutations_by_kind))
+    lines.extend(_counter_lines("rejected", background.identity_rejections_by_reason))
     if background.trait_drift_total:
         lines.append(
             "  net trait drift  "
@@ -1288,6 +1357,16 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
     lines.extend(_counter_lines("dream origin", background.dream_origins))
     lines.extend(_counter_lines("consolidation origin", background.consolidation_origins))
     lines.extend(_counter_lines("phase failures", background.phase_failures))
+
+    memory = analysis.memory
+    if memory.working_merges:
+        heading("MEMORY")
+        lines.append(
+            f"working-memory merges {memory.working_merges}  "
+            f"(repeats absorbed instead of re-injected; "
+            f"most-repeated item seen {memory.working_max_repeats}×)"
+        )
+        lines.extend(_counter_lines("merged by type", memory.working_merges_by_type))
 
     continuity = analysis.continuity
     heading("CONTINUITY")

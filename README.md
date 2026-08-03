@@ -108,6 +108,15 @@ persists across a restart is a self that living has revised — not the one it
 first booted with. Every mutation is a distinct JSONL event carrying
 before/after values and the episode IDs that motivated it.
 
+What may enter that self-model is checked first. A live run stored the interest
+"new interest this experience revealed" and the value "new value" — the
+reflection prompt's own example text handed back — and a placeholder in
+identity is worse than no mutation at all: it persists into every later prompt,
+snapshot and reflection as if the entity had discovered something about itself.
+Mutations are now validated before they are applied, and a refusal is its own
+`identity.mutation_rejected` event carrying the rejected text and the reason
+(`core/identity.py`).
+
 ### 3. Valenced experience — *mostly built*
 
 > Things matter to it; outcomes have stakes that change future behaviour.
@@ -170,9 +179,9 @@ Every subsystem this README mentions, and what is actually wired.
 | Subsystem | Status | Where |
 |---|---|---|
 | Consciousness loop (adaptive tick rate) | **Built** | `core/consciousness.py` |
-| Drive system — 7 drives, config-tunable | **Built** | `core/drives.py` |
+| Drive system — 7 drives, config-tunable, calibrated in wall-clock rebuild times | **Built** | `core/drives.py`, `config.py` |
 | Emotional model — PAD + 8 discrete, appraisal | **Built** | `core/emotions.py` |
-| Working memory (capacity-bounded) | **Built** | `memory/working.py` |
+| Working memory (capacity-bounded, dedupes repeats on add) | **Built** | `memory/working.py`, `core/similarity.py` |
 | Episodic memory (ChromaDB) + mood-congruent recall | **Built** | `memory/episodic.py` |
 | Semantic memory (SQLite graph) — written *and* read | **Built** | `memory/semantic.py` |
 | Dreaming — LLM-composed, stored as episodes | **Built** | `memory/dreaming.py` |
@@ -180,7 +189,7 @@ Every subsystem this README mentions, and what is actually wired.
 | Directive channel — user instructions become goals | **Built** | `core/directives.py`, `core/goals.py` |
 | Self-state persistence (atomic, schema-versioned) | **Built** | `core/self_state.py` |
 | Background mind — dreams, consolidation, identity, summaries | **Built** | `core/background.py` |
-| Identity evolution (interests, values, narrative, trait drift) | **Built** | `core/identity.py` + background |
+| Identity evolution (interests, values, narrative, trait drift), validated before it is applied | **Built** | `core/identity.py` + background |
 | Circuit breaker, thought dampening, failed-action memory (commands and dead URLs) | **Built** | `core/consciousness.py` |
 | Safety rails — rate limiter, kill file, egress audit | **Built** | `core/safety.py`, `tools/audit.py` |
 | Honest feedback — a refused tool call and a rate-limited action explain themselves on the next tick | **Built** | `core/decision.py`, `core/safety.py`, `core/consciousness.py` |
@@ -470,13 +479,15 @@ names, and an unset `background` block means the two minds share the primary
 endpoint. Ollama, Anthropic, OpenAI and OpenRouter configurations are kept in
 the example file as commented alternatives.
 
-The other blocks worth knowing: `drives` (per-drive decay, threshold,
-satisfaction rate, weight), `goals` (`max_active_goals`, `review_mode`,
-frustration thresholds), `directives` (`enabled`, `require_review`,
-`selection_boost`), `background` (cadence per phase, `max_trait_drift`),
-`persistence` (snapshot interval, `fresh_start`), `safety`
-(`max_actions_per_hour`, kill file) and `consciousness` (tick rate bounds,
-`chat_history_turns`).
+The other blocks worth knowing: `drives` (per-drive build-up rate, threshold,
+satisfaction rate, weight — the rates are per second of wall clock, documented
+as the time each drive takes to rebuild from nothing to urgent), `goals`
+(`max_active_goals`, `review_mode`, frustration thresholds), `directives`
+(`enabled`, `require_review`, `selection_boost`), `background` (cadence per
+phase, `max_trait_drift`, `identity_echo_threshold`), `memory`
+(`working_memory_capacity`, `working_memory_dedupe_threshold`), `persistence`
+(snapshot interval, `fresh_start`), `safety` (`max_actions_per_hour`, kill
+file) and `consciousness` (tick rate bounds, `chat_history_turns`).
 
 ---
 
@@ -497,6 +508,8 @@ prometheus/
 │   │   ├── self_state.py    # snapshot / restore
 │   │   ├── safety.py        # rate limiter + kill file
 │   │   ├── thought.py  decision.py
+│   │   ├── execution.py     # doing vs. describing (F2)
+│   │   ├── similarity.py    # one definition of "how alike is this text"
 │   ├── memory/              # working, episodic, semantic, procedural,
 │   │                        # consolidation, dreaming
 │   ├── llm/                 # base, anthropic, openai, openrouter, ollama,
@@ -579,6 +592,7 @@ Two things a fresh clone needs before the suite passes:
 - [x] Directive channel: what you tell it becomes what it pursues
 - [x] Honest feedback: a rejected tool call says why, a braked action says it was braked
 - [x] Doing vs. describing: writing about a task no longer pays for doing it
+- [x] Memory and identity hygiene: placeholder self-revisions are refused, repeated thoughts stop accumulating, drives are calibrated to the cadence runs actually hit
 
 **Next, in rough order**
 

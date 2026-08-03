@@ -51,6 +51,17 @@ from prometheus.core.execution import (
     is_execution_tool,
     ran_artifacts,
 )
+# The duplicate-goal guard's Jaccard now lives in `core/similarity.py`, where
+# identity validation and working-memory dedupe read it too — one definition of
+# "how alike are these two texts", not three. Imported here (rather than the
+# other way round) so every existing `goals.word_overlap` / `.text_similarity`
+# call site and test keeps working unchanged.
+from prometheus.core.similarity import (  # noqa: F401 — re-exported by name
+    MIN_CONTENT_WORD_LEN as _MIN_CONTENT_WORD_LEN,
+    content_words as _content_words,
+    text_similarity,
+    word_overlap,
+)
 from prometheus.llm.base import LLMProvider, Message, MessageRole
 
 if TYPE_CHECKING:  # pragma: no cover — typing only, no runtime import cycle
@@ -66,9 +77,6 @@ KNOWN_DRIVES: tuple[str, ...] = (
 
 # Paths under the entity's project workspace count as goal artifacts.
 _PROJECT_PATH_RE = re.compile(r"(?:~|/home/[\w-]+)/projects/[\w~./-]*[\w/-]")
-
-# Words shorter than this carry no signal for overlap heuristics.
-_MIN_CONTENT_WORD_LEN = 4
 
 
 class GoalStatus:
@@ -464,40 +472,6 @@ class GoalStore:
 
 
 # ── Heuristics (module-level so they are independently testable) ────────────
-
-
-def _content_words(text: str) -> set[str]:
-    """Lowercased words long enough to carry meaning."""
-    return {
-        w for w in re.findall(r"[a-zA-Z_][a-zA-Z_'-]*", text.lower())
-        if len(w) >= _MIN_CONTENT_WORD_LEN
-    }
-
-
-def word_overlap(needle: str, haystack: str) -> float:
-    """Fraction of `needle`'s content words that appear in `haystack`."""
-    words = _content_words(needle)
-    if not words:
-        return 0.0
-    hay = _content_words(haystack)
-    return len(words & hay) / len(words)
-
-
-def text_similarity(a: str, b: str) -> float:
-    """Symmetric content-word overlap (Jaccard) between two texts.
-
-    `word_overlap` is deliberately directional — "how much of this question
-    did that action address" — which is the wrong shape for duplicate
-    detection: a two-word title sits entirely inside a longer one without the
-    two naming the same goal. Jaccard is symmetric, so neither argument order
-    nor length can inflate the score. Texts with no content words score 0.0:
-    no signal is not evidence of duplication.
-    """
-    words_a = _content_words(a)
-    words_b = _content_words(b)
-    if not words_a or not words_b:
-        return 0.0
-    return len(words_a & words_b) / len(words_a | words_b)
 
 
 def goal_similarity(

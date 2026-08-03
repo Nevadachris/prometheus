@@ -34,6 +34,7 @@ const IDENTITY_LABELS: Record<string, string> = {
   narrative_updated: 'self-narrative rewritten',
   trait_drifted: 'trait drifted',
   interaction_recorded: 'relationship updated',
+  mutation_rejected: 'mutation refused',
 };
 
 function asText(value: unknown): string {
@@ -136,18 +137,45 @@ function FeedEntry({ entry }: { entry: BackgroundEntry }) {
         <p className="text-xs text-text-secondary">
           {entry.mutationCount ?? 0} mutation{entry.mutationCount === 1 ? '' : 's'}
           {(entry.kinds?.length ?? 0) > 0 && `: ${entry.kinds!.join(', ').replace(/_/g, ' ')}`}
+          {(entry.rejectedCount ?? 0) > 0 && (
+            <span className="text-accent-red"> · {entry.rejectedCount} refused</span>
+          )}
         </p>
       )}
 
       {entry.kind === 'identity' && (
         <>
           <p className="text-xs text-text-secondary">
-            <span className="text-accent-amber font-medium">{entry.field}</span>
+            <span
+              className={
+                entry.subtype === 'mutation_rejected'
+                  ? 'text-accent-red font-medium'
+                  : 'text-accent-amber font-medium'
+              }
+            >
+              {entry.field}
+            </span>
             {entry.detail ? ` — ${entry.detail}` : ''}
           </p>
+          {entry.subtype === 'mutation_rejected' && entry.rejected && (
+            <p
+              className="text-[10px] text-text-muted font-mono mt-0.5 line-through"
+              title="text refused before it could enter the self-model"
+            >
+              {entry.rejected}
+            </p>
+          )}
           {entry.subtype === 'trait_drifted' && (
             <p className="text-[10px] text-text-muted font-mono mt-0.5">
               {asText(entry.before)} → {asText(entry.after)}
+            </p>
+          )}
+          {/* A rewrite of the entity's own story about itself, shown with what
+              it replaced — the before/after Hard Constraint 5 requires, which
+              this feed previously rendered as an empty detail line. */}
+          {entry.subtype === 'narrative_updated' && (
+            <p className="text-[10px] text-text-muted mt-0.5 italic">
+              was: "{asText(entry.before).slice(0, 160)}"
             </p>
           )}
           {(entry.episodeIds?.length ?? 0) > 0 && (

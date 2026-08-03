@@ -404,6 +404,80 @@ A run where `steps withheld` climbs while `artifacts run` stays at zero is an
 entity stuck in the describing loop — the same shape as the original finding,
 now visible as a number instead of as fourteen files.
 
+### Nothing placeholder may enter the self-model
+
+Identity is the slowest-moving, least-reversible state the entity has, and a
+live run wrote the interest `"new interest this experience revealed"` and the
+value `"new value"` into it — the reflection prompt's own example text handed
+back by the model. Placeholders there are worse than no mutation: they persist
+into every later prompt, every snapshot and the next reflection pass as if the
+entity had discovered something about itself.
+
+Every proposed mutation is now checked before it is applied. Empty text,
+placeholders (`TODO`, `n/a`, `none`, unfilled `<template>` markup) and anything
+that echoes the prompt's own example for a field are refused, each as its own
+`identity.mutation_rejected` event carrying the rejected text and the reason.
+Nothing is substituted for a refused mutation — reflection still fails loudly
+rather than inventing a self. `background.identity_echo_threshold` (default
+0.8) loosens or tightens only the echo reading; empty and placeholder text is
+refused regardless.
+
+```bash
+# what the model tried to write into the self, and why it was refused
+jq -r 'select(.event_type=="identity.mutation_rejected")
+       | "\(.data.field)\t\(.data.rejection_reason)\t\(.data.rejected_value)"' \
+  logs/events.jsonl
+
+prometheus analyze logs/events.jsonl | grep -A3 "identity mutations"
+```
+
+A run whose reflections are *all* refused is a model returning the template
+rather than reflecting; check the background endpoint's model and temperature
+before assuming the entity has nothing to say about itself.
+
+### Repeated thoughts stop crowding the window
+
+Working memory re-enters the prompt on every tick, so a thought the entity
+keeps having used to occupy several of its ten slots — each copy arriving
+fresh. That is one of the ways a belief outlives its cause: an earlier run kept
+narrating "execution restrictions" for 200+ ticks after the defect behind it
+was fixed. An add similar enough to an item already held
+(`memory.working_memory_dedupe_threshold`, default 0.8) now refreshes and
+boosts that item instead, and records the merge.
+
+```bash
+# how much the entity is repeating itself, and what it keeps coming back to
+jq -r 'select(.event_type=="memory.working_deduped")
+       | "\(.data.repeats)\t\(.data.content)"' logs/events.jsonl | sort -rn | head
+
+prometheus analyze logs/events.jsonl | grep -A3 "working-memory merges"
+```
+
+A single item with a repeat count in the dozens is the entity circling; the
+window is no longer full of it, but the thought itself is still worth reading.
+`working_memory_dedupe_threshold: 1.5` (above 1.0) disables the merge entirely.
+
+### Drives are calibrated in wall-clock time
+
+`drives.*.decay_rate` builds a drive up per **second**, not per tick, and the
+tick rate varies between 1s and 30s with arousal. The defaults are calibrated
+against the cadence real runs hit (~18-25s per tick) and each is documented in
+`config.example.yaml` as the time that drive takes to rebuild from nothing to
+urgent: curiosity ~4 minutes, novelty ~7, competence ~8, expression ~10, social
+~12, autonomy ~14, rest ~17.
+
+Two consequences worth knowing before you watch a boot. A **cold** start (no
+snapshot) now spends its first two or three minutes below every threshold, so
+the entity perceives and logs but does not think — the per-tick INFO line still
+prints, and a message wakes it immediately. And a drive nobody feeds no longer
+parks at the 0.95 cap within ten minutes; it settles just above its own
+threshold and climbs slowly, so `prometheus analyze`'s drive trajectories stay
+readable as "how long has this gone unfed" rather than showing five flat lines.
+
+If you tighten these rates, tighten them together: the drive values feed
+arousal, arousal sets the tick rate, and the tick rate sets how much every
+drive accumulates per tick.
+
 ### Goal review mode
 
 With `goals.review_mode: true`, newly spawned goals start `pending` and never

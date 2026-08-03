@@ -3,16 +3,156 @@
 Identity isn't a static prompt — it's an evolving self-model built from experience.
 Big Five personality traits drift slowly, while interests, values, opinions, and
 the self-narrative emerge from the entity's lived experience.
+
+Because identity is the slowest-moving, least-reversible state the entity has,
+this module also owns the gate on what may enter it. A live run stored the
+interest "new interest this experience revealed" and the value "new value" —
+the reflection prompt's own JSON template handed straight back — and those
+strings then rode into every prompt, every snapshot and the next reflection
+pass as if the entity had discovered something about itself (finding F5).
+`IDENTITY_FIELD_HINTS` is the one place those example strings are written; the
+reflection prompt renders from it and `validate_identity_text` refuses anything
+that echoes it, is a placeholder, or is empty.
 """
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from prometheus.config import IdentityConfig
+from prometheus.core.similarity import text_similarity
+
+# The example text the reflection prompt shows for each field it asks about.
+# ONE source: `background._build_identity_messages` renders its JSON template
+# from this dict, and `validate_identity_text` rejects candidates that echo it.
+# Two copies would drift, and the failure would be silent in the worst
+# direction — the validator quietly stops recognizing the exact string the
+# prompt is teaching the model to produce.
+IDENTITY_FIELD_HINTS: dict[str, str] = {
+    "interests": "new interest this experience revealed",
+    "values": "new value",
+    "self_narrative": "revised 2-3 sentence first-person narrative",
+    "relationship_note": "what you noticed about the person you talk to",
+    "reasoning": "why these changes, citing what happened",
+}
+
+# Text that says nothing about this entity, whatever field it arrives in.
+# Matched after normalization (lowercased, punctuation and leading articles
+# stripped), so "N/A.", "n/a" and "  NA  " are one entry. Anything that
+# normalizes to nothing at all ("...", "—", "?") is caught as empty before it
+# reaches this set.
+PLACEHOLDER_TEXTS: frozenset[str] = frozenset({
+    "n a", "na", "nil", "none", "null", "no change", "nothing", "unchanged",
+    "same", "same as before", "unknown", "todo", "tbd", "to be determined",
+    "placeholder", "example", "sample", "string", "text", "value", "values",
+    "interest", "interests", "new", "new values", "new interest",
+    "new interests", "self", "self narrative", "narrative",
+    "your interest here", "your value here", "insert here", "etc",
+    "and so on", "list of interests", "list of values",
+})
+# "new value" is deliberately NOT in that set: it is the values field's hint
+# verbatim, and letting the echo rule own it keeps the reported reason honest
+# about where the text came from.
+
+# A candidate this close (Jaccard, `core/similarity`) to a field hint is the
+# prompt's own example wearing slightly different words.
+DEFAULT_HINT_ECHO_THRESHOLD = 0.8
+
+# Below this many characters there is no room for a real interest or value.
+MIN_IDENTITY_TEXT_CHARS = 3
+
+# The self-narrative is the story that survives restarts; a two-word one is a
+# failed generation, not a revision.
+MIN_NARRATIVE_CHARS = 20
+
+# Rejection reasons — the identity analogue of a decision's `parse_path`. Every
+# refusal is logged with exactly one of these.
+REJECT_EMPTY = "empty"
+REJECT_TOO_SHORT = "too_short"
+REJECT_PLACEHOLDER = "placeholder"
+REJECT_SCHEMA_ECHO = "echoes_schema_hint"
+REJECT_TEMPLATE_MARKUP = "template_markup"
+
+# `<your interest here>`, `[interest]`, `{{value}}` — a template the model
+# failed to fill in rather than an answer.
+_MARKUP_RE = re.compile(r"^\s*[<\[{]+.*[>\]}]+\s*$")
+
+# Articles and other function words that carry no signal when deciding whether
+# two short phrases are the same phrase.
+_NORMALIZE_STRIP = re.compile(r"[^a-z0-9\s]+")
+_LEADING_ARTICLES = ("a ", "an ", "the ")
+
+
+def _normalize_identity_text(text: str) -> str:
+    """Lowercase, drop punctuation, collapse whitespace, strip a leading article."""
+    normalized = _NORMALIZE_STRIP.sub(" ", text.lower())
+    normalized = " ".join(normalized.split())
+    for article in _LEADING_ARTICLES:
+        if normalized.startswith(article):
+            normalized = normalized[len(article):]
+            break
+    return normalized
+
+
+def validate_identity_text(
+    field: str,
+    value: str,
+    *,
+    hint_threshold: float = DEFAULT_HINT_ECHO_THRESHOLD,
+) -> str | None:
+    """Why this text may not enter the self-model, or None if it may.
+
+    The gate finding F5 asked for: a mutation is validated BEFORE it is
+    applied, and a refusal names its reason so the refusal itself is auditable
+    rather than a silent no-op.
+
+    Args:
+        field: The self-model field this text is destined for — used to pick
+            the minimum length and the hint it must not echo. Unknown fields
+            are still checked against every hint and the placeholder set.
+        value: The candidate text, as the model produced it.
+        hint_threshold: Jaccard similarity at or above which the candidate
+            counts as an echo of a field hint. Above 1.0 disables echo
+            detection (a fraction cannot reach it), leaving the exact-match
+            and placeholder rules in force.
+
+    Returns:
+        One of the `REJECT_*` reasons, or None when the text is usable.
+    """
+    if not value or not value.strip():
+        return REJECT_EMPTY
+
+    stripped = value.strip()
+    if _MARKUP_RE.match(stripped):
+        return REJECT_TEMPLATE_MARKUP
+
+    normalized = _normalize_identity_text(stripped)
+    if not normalized:
+        return REJECT_EMPTY
+    if normalized in PLACEHOLDER_TEXTS:
+        return REJECT_PLACEHOLDER
+
+    minimum = (
+        MIN_NARRATIVE_CHARS if field == "self_narrative"
+        else MIN_IDENTITY_TEXT_CHARS
+    )
+    if len(stripped) < minimum:
+        return REJECT_TOO_SHORT
+
+    # An echo of the prompt's own example, for this field or any other: a
+    # model that pastes the template back does not reliably paste it into the
+    # field it came from.
+    for hint in IDENTITY_FIELD_HINTS.values():
+        if normalized == _normalize_identity_text(hint):
+            return REJECT_SCHEMA_ECHO
+        if hint_threshold <= 1.0 and text_similarity(stripped, hint) >= hint_threshold:
+            return REJECT_SCHEMA_ECHO
+
+    return None
 
 
 class Relationship(BaseModel):
