@@ -184,6 +184,19 @@ goals:
   pause_cooldown_ticks: 30            # paused goals become eligible again after this
   max_pauses_before_abandon: 3        # paused this many times -> abandoned
   competence_deepen_boost: 1.5        # high competence deepens the most-invested goal
+  # Doing vs. describing. A step that asks for something to be RUN (it names
+  # execute_code/shell, or its description says run/execute/test/benchmark/...)
+  # now closes only on a successful execution — the entity used to close it by
+  # writing a document about it, which is why 339 ticks produced 14 markdown
+  # files and zero executions. Writing is untouched as an activity: it still
+  # runs, still satisfies expression, still logs progress; it just no longer
+  # counts as having done the thing it describes.
+  require_execution_evidence: true    # false = pre-Phase-D behaviour (any tool
+                                      # match closes any step)
+  restatement_overlap_threshold: 0.6  # a written payload this much of which is
+                                      # already the goal's own words is the goal
+                                      # citing itself, and stops counting as
+                                      # evidence. >1.0 disables the guard.
 
 # ─── The Directive Channel (what you say becomes what it wants) ──────────────
 # Chat used to be a dead end for intent: the entity replied and went back to

@@ -146,6 +146,16 @@ selection boost so it shapes the *next* tick rather than an eventual one.
 Asking is not overriding — a directive goal competes with the entity's own
 goals, it just starts loud.
 
+And pursuit now distinguishes doing from describing. Writing a document about
+a task used to satisfy the same competence drive as executing it, for a
+fraction of the effort — so a 339-tick run produced fourteen markdown files
+and zero executions while narrating imminent execution throughout. Writing now
+pays expression; competence is paid for code that ran, with an extra increment
+when the thing that ran is a file the entity built. A planned step that has to
+be *run* stays open until something runs, and a document made of the goal's
+own words back is recorded as writing rather than read as evidence. The entity
+still writes — it is simply no longer paid for the task by describing it.
+
 The headline metric: the **forced-action rate**, the fraction of decisions with
 `parse_path=circuit_breaker_forced`. It is a number you can compute from any
 run's log (`prometheus analyze`), and driving it toward zero is what "the
@@ -174,6 +184,7 @@ Every subsystem this README mentions, and what is actually wired.
 | Circuit breaker, thought dampening, failed-action memory (commands and dead URLs) | **Built** | `core/consciousness.py` |
 | Safety rails — rate limiter, kill file, egress audit | **Built** | `core/safety.py`, `tools/audit.py` |
 | Honest feedback — a refused tool call and a rate-limited action explain themselves on the next tick | **Built** | `core/decision.py`, `core/safety.py`, `core/consciousness.py` |
+| Doing vs. describing — writing pays expression, competence is paid for what ran, and a step that must be run does not close by being written about | **Built** | `core/execution.py`, `core/drives.py`, `core/goals.py` |
 | LLM providers — anthropic, openai, openrouter, ollama, vllm | **Built** | `llm/` |
 | Two-endpoint topology (foreground / background GPUs) | **Built** | `config.py`, `llm/vllm.py` |
 | Tools — web_search, web_fetch, read_file, write_file, execute_code, journal, api_call, shell | **Built** | `tools/` |
@@ -278,7 +289,9 @@ When a tick does need to think:
    action the limiter refuses becomes a rest that says it was refused rather
    than one that looks chosen.
 8. **Reflect** — satisfy drives by outcome, appraise the result, write goal
-   progress and valence.
+   progress and valence. Execution and documentation are paid differently:
+   writing satisfies expression, competence is paid for code that ran, and a
+   planned step that has to be *run* is not closed by a document describing it.
 9. **Broadcast / log / persist** — WebSocket state to the Observer, a structured
    JSONL event, and a self-state snapshot every N ticks.
 
@@ -565,6 +578,7 @@ Two things a fresh clone needs before the suite passes:
 - [x] Observer UI: Goals panel and Background Mind feed
 - [x] Directive channel: what you tell it becomes what it pursues
 - [x] Honest feedback: a rejected tool call says why, a braked action says it was braked
+- [x] Doing vs. describing: writing about a task no longer pays for doing it
 
 **Next, in rough order**
 

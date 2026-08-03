@@ -1692,3 +1692,195 @@ honestly empty for older logs rather than being guessed from a WAIT whose tool
 name is genuinely gone. The same reasoning as Phase A's `tools.fetch_suppressed`:
 a suppression should be a run statistic, and a statistic that would make
 historical runs look clean is worse than no statistic.
+
+---
+
+## Build Plan 2 — Phase D — Doing vs. describing
+
+### The exact calibration: what stopped paying competence, and what deliberately kept paying it
+
+The phase asks for direction plus "exact calibration recorded in
+DECISIONS.md", so here it is. Removed: `write_file` and `write` in
+`ACTION_DRIVE_MAP` lose `competence` and pay `expression` alone, and
+`FileWriteTool.drives` loses it too — the tool's own list is what a *failed*
+write frustrates, so leaving competence there would have meant a failed write
+costing a drive that a successful one no longer paid. `journal` already paid
+`expression`/`rest` and is unchanged. Kept exactly as they were: `shell` (0.3
+competence, 0.3 autonomy), `execute_code` (0.25 competence, 0.15 curiosity),
+and — the deliberate part — `read_file`, `web_fetch` and `api_call`, which
+still pay competence. The temptation was to read "competence keys on
+execute_code/shell success and on artifacts that ran" as a whitelist and strip
+the rest, and I did not, because F2 is a finding about *production*: the entity
+substituted describing for doing, not reading for doing, and there is no
+evidence in the archived runs that comprehension was being used as a
+substitute. Stripping competence from three more tools would have changed three
+more measured mechanisms on no evidence, in a phase whose one drive change is
+already a cross-run confound. Added: `EXECUTED_ARTIFACT_COMPETENCE = 0.1` on
+top of the execution's own payout when the execution ran an artifact — about a
+third of an execution, because getting a file you built to run is the strongest
+competence evidence observable from outside the entity, and it is still one
+action.
+
+### FLAG: the competence retuning is a version confound for cross-run comparisons
+
+Per `docs/observations/README.md`, cross-run comparisons are valid only if the
+measured mechanism did not change between the two pinned commits. This phase
+changes one, and it is a load-bearing one: before this commit a successful
+`write_file` satisfied competence by `satisfaction_rate` (0.3 by default);
+after it, it satisfies none. Any run that wrote a lot — which is every run that
+produced finding F2 — will show a *higher* competence trajectory after this
+commit for identical behaviour, because the drive is no longer being paid down
+by documents. That propagates: competence is a selection input
+(`competence_deepen_boost`), a circuit-breaker input (`_DRIVE_TOOL_PREFERENCE`)
+and an arousal input (tick cadence), so decision mixes, forced-action rates and
+wall-clock cadence are all downstream of it. Runs before and after this commit
+must not be pooled for competence values, for any statistic derived from
+overall arousal, or for tool-choice distributions. This is the third such
+boundary in Build Plan 2 (Phase C's withheld-rest appraisal was the second, and
+Phase E's drive retuning will be the fourth); a paper written from a run after
+this commit needs all of them in its header. The progress-heuristic and prompt
+changes below are a second confound of the subtler kind Phase C already
+flagged: the entity's inputs changed, so what it chooses after writing
+something is not comparable either.
+
+### The execution guard can only ever refuse — that is what "keep its false-negative bias" means
+
+The code the phase points at is the tool-match rule from Build Plan 1 Phase 2:
+`tool_match or desc_match` closes a `next_action`. I did not replace it. It
+still decides, unchanged, whether an action *looks like* it finished a step;
+what is new is a veto applied after it, and only after it — a step whose `tool`
+is an execution tool, or whose description carries an execution word, stays
+open unless the acting tool was `shell` or `execute_code`. The property this
+shape buys is that the new rule is provably one-directional: every step the old
+heuristic left open, the new one also leaves open, and the only behaviour
+change possible is a step staying open that used to close. That is the bias
+Phase 2 chose on purpose (an unclosed step costs staleness; a falsely closed
+one silently completes a goal that was never done), and a phase about a
+mechanism paying out for work that did not happen is the wrong place to start
+closing things more eagerly. The word list behind `demands_execution` is
+curated in the same direction: "write", "draft", "summarize", "outline" are
+absent so a step that genuinely asks for a document stays closeable by
+producing one; "start", "generate", "build", "create" are absent for being too
+generic to mean anything; and "test", "benchmark" and "profile" are present
+despite also being nouns, so "summarize the benchmark results" reads as
+execution-demanding. That last one is a known over-eagerness, accepted with a
+test naming it, because its cost is a step held open one action too long.
+
+### The restatement guard: a goal may not cite itself
+
+The phase's bullet names a `write_file` "whose payload is prose about the
+action", and implementing only the execution veto would have left the more
+general defect standing — the one found while driving a directive goal end to
+end in Phase B. `forced_action_args("write_file")` builds its file content out
+of the goal's own title, description, open questions and next actions; the
+progress heuristic then reads that content back and closes every question and
+step whose words appear in it. The evidence for the goal is the goal. So a
+documentation payload (`write_file.content`, `journal.entry` + `title`) that is
+at least `goals.restatement_overlap_threshold` (0.6, matching the other
+progress heuristics) *the goal's own vocabulary* is excluded from the evidence
+text — measured with the existing directional `word_overlap` in its natural
+direction, "how much of this payload did the goal already contain", so no third
+similarity function enters the codebase. Three consequences worth stating.
+Genuinely new writing is unaffected and still closes questions, which is the
+"do not nerf writing" constraint holding. The write itself is untouched: it
+runs, satisfies expression, records a progress entry, contributes artifacts,
+and appends to valence history — it is recorded, not punished. And exclusion is
+by parameter *name* rather than by comparing values, because a tool with two
+payload parameters would otherwise match neither.
+
+### `claim_text` and `evidence_text`, so a substitution stays countable
+
+The two guards overlap: an essay about an execution step is both a
+restatement and a non-execution action, and whichever one is checked first
+makes the other invisible. Checked in the natural order the essay simply
+"doesn't match", and `actions_withheld` — the field that exists to *count* F2 —
+reads empty on the exact event it was built for. So `record_outcome` computes
+two texts. `claim_text` is everything the action said about itself, and answers
+"did this action look like it finished that step"; `evidence_text` is the
+restatement-narrowed version, and answers "may it actually close one". A step
+that was claimed but demands execution is recorded in `actions_withheld`; a
+step that was claimed and survives the veto still has to be credited on
+`evidence_text`. Both facts land on the same progress entry, so the log says
+both that the entity's write looked like the step and that neither guard let it
+through. `evidence_path` (`action_text` / `restatement_excluded`) is this
+layer's `parse_path`, and `prometheus analyze` counts all three
+(`goals.actions_withheld` with a per-tool breakdown, `artifacts_run`,
+`progress_restatements`) from the `goal.progress` event, where they are hoisted
+to the top level alongside the entry so either shape reads the same. Archived
+runs carry none of these and report zero, which is honest for counts (the
+Phase-6 rule about absent statistics applies to rates, and there are none
+here).
+
+### An artifact "ran" only if the arguments say so, never the output
+
+`ran_artifacts` reads a successful execution's *arguments* and never its
+output. The rejected alternative — scanning what the action printed — fails in
+a specific and self-serving way: a program that prints "generated report.py"
+would credit itself with having run a file it merely wrote, which is finding F2
+reconstructed inside the mechanism built to detect it. `shell` additionally
+requires an invocation: the path must be the command itself (`./build.sh`) or
+follow an interpreter (`python`, `bash`, `node`, `pytest`, …), because `cat
+main.py` and `ls -la main.py` are inspections and crediting them would blur the
+one distinction this module exists to hold. `execute_code` is more permissive —
+any runnable path named in code that then executed successfully counts — since
+the code is by definition already running and the alternative is parsing Python
+to discover whether `runpy`, `exec` or `subprocess` was the door; the surface is
+small, because the entity has to have written the path into code that ran. Only
+paths with a runnable extension qualify: a bare `~/projects/thing` is a
+directory as far as this module can tell, and calling it an artifact that ran
+would be a guess. `Goal.artifacts_run` is then a property derived from the
+progress log rather than a new column — the fact is already recorded on every
+entry that produced it, a second copy could disagree with the first, and no
+SQLite migration is needed for a goal store full of live records.
+
+### The entity is told at the point of choosing, not after the fact
+
+Phase C established that a mechanism the entity cannot see becomes a mechanism
+it confabulates about, and a progress rule the entity is not told about is a
+step that mysteriously never completes — F3 wearing different clothes. Two
+surfaces, both minimal. The decision prompt's `GOAL FOCUS` block gains one
+sentence when the top step demands execution ("That step has to be RUN — use
+execute_code or shell. Writing a document about it does not complete it and
+will not be recorded as progress on it"), placed there rather than in the
+system prompt because the decision prompt is where the tool is actually picked,
+which is where F2's substitution happens. And the goal section now separates
+`Artifacts so far` from `Of your artifacts, these have actually run`, because
+existing and working are different facts about the same file and the entity had
+no way to tell them apart about its own output. Both are driven by
+`get_goal_context`, so the flag the prompt renders is computed from the same
+config the heuristic obeys — turning `require_execution_evidence` off silences
+the sentence too, rather than leaving the entity being told about a rule that
+is no longer enforced.
+
+### The circuit breaker was not touched, because the drive change already steers it
+
+The obvious follow-on would be to teach `_select_forced_action` to prefer an
+execution tool when the goal's top step demands one. I did not, for two
+reasons. The breaker already prefers the top `next_action`'s own tool when it
+names one, so the directed case is covered; and for the undirected case the
+drive change does the steering by itself. `_DRIVE_TOOL_PREFERENCE` maps
+competence to `["shell", "execute_code"]` and expression to `["write_file",
+"journal"]`, and the dominant drive picks the branch — so now that documents no
+longer pay competence down while they do satisfy expression, a stretch of
+writing drives expression *below* threshold and leaves competence *above* it,
+which hands the breaker to the execution branch on its own. That is the drive
+system doing the work the drive system is for, and a hardcoded preference
+layered on top would have made the same behaviour arrive by two routes with
+only one of them visible in the drive telemetry. What remains true and is worth
+recording: the breaker can still force a `write_file` on a goal whose next step
+must be run. It simply no longer gets progress for it — the step stays open,
+`actions_withheld` records the attempt, and the next tick's prompt says the
+step has to be run.
+
+### Two guards, two knobs, and what each one restores
+
+`goals.require_execution_evidence` (default true) and
+`goals.restatement_overlap_threshold` (default 0.6, above 1.0 disables) are
+separate because they are separate mechanisms with separate failure modes: one
+is about the *kind* of action, the other about the *content* of the evidence,
+and an operator who finds the word list too eager for their entity's phrasing
+should be able to turn that off without also re-opening the self-citation hole.
+Turning both off restores the pre-Phase-D progress heuristic exactly, which is
+asserted by a test — the guarantee being that this phase added refusals to an
+existing rule rather than replacing it, so the old behaviour is still reachable
+by configuration and can be measured against the new one on the same commit.

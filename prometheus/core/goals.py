@@ -44,6 +44,13 @@ from pydantic import BaseModel, Field
 
 from prometheus.config import DirectivesConfig, GoalsConfig
 from prometheus.core.drives import DriveSystem
+from prometheus.core.execution import (
+    demands_execution,
+    documentation_payload,
+    documentation_payload_params,
+    is_execution_tool,
+    ran_artifacts,
+)
 from prometheus.llm.base import LLMProvider, Message, MessageRole
 
 if TYPE_CHECKING:  # pragma: no cover — typing only, no runtime import cycle
@@ -114,7 +121,12 @@ class NextAction(BaseModel):
 
 
 class ProgressEntry(BaseModel):
-    """One recorded step of progress on a goal."""
+    """One recorded step of progress on a goal.
+
+    The last three fields are Phase-D provenance for what progress the
+    heuristic did NOT credit and why. They are additive with defaults, so
+    progress entries written by earlier phases deserialize unchanged.
+    """
 
     timestamp: float = Field(default_factory=time.time)
     tick_number: int = 0
@@ -124,6 +136,21 @@ class ProgressEntry(BaseModel):
     questions_addressed: list[str] = Field(default_factory=list)
     actions_done: list[str] = Field(default_factory=list)
     episode_ids: list[str] = Field(default_factory=list)
+
+    artifacts_run: list[str] = Field(default_factory=list)
+    """Runnable files this action actually executed — the difference between a
+    script that exists and a script that works."""
+
+    actions_withheld: list[str] = Field(default_factory=list)
+    """Next actions left open because they ask for something to be RUN and
+    this action described it instead. Writing an essay about a task no longer
+    closes the task."""
+
+    evidence_path: str = "action_text"
+    """How the action's own text was read as evidence: `action_text` (all of
+    it, as every phase before D did) or `restatement_excluded` (a documentation
+    payload that was mostly the goal's own words handed back, so it counted as
+    expression but not as progress). The progress layer's `parse_path`."""
 
 
 class ValenceEntry(BaseModel):
@@ -173,6 +200,23 @@ class Goal(BaseModel):
         recent = self.valence_history[-window:]
         return sum(entry.valence for entry in recent) / len(recent)
 
+    @property
+    def artifacts_run(self) -> list[str]:
+        """Artifacts of this goal that have actually executed, in first-run
+        order.
+
+        Derived from the progress log rather than stored as its own column:
+        the fact is already recorded on every progress entry that produced it,
+        and a second copy could disagree with the first. `artifacts` is what
+        the goal has produced; this is the subset that works.
+        """
+        seen: list[str] = []
+        for entry in self.progress_log:
+            for path in entry.artifacts_run:
+                if path not in seen:
+                    seen.append(path)
+        return seen
+
     def summary_dict(self) -> dict[str, Any]:
         """Compact representation for events and API listings."""
         return {
@@ -183,6 +227,7 @@ class Goal(BaseModel):
             "open_questions": len(self.open_questions),
             "next_actions": len(self.next_actions),
             "artifacts": len(self.artifacts),
+            "artifacts_run": len(self.artifacts_run),
             "ticks_invested": self.ticks_invested,
             "times_selected": self.times_selected,
             "times_paused": self.times_paused,
@@ -206,6 +251,7 @@ class Goal(BaseModel):
             "questions": list(self.open_questions[:preview]),
             "actions": [action.description for action in self.next_actions[:preview]],
             "artifact_paths": list(self.artifacts[:preview]),
+            "artifacts_run_paths": list(self.artifacts_run[:preview]),
             "valence_series": [
                 round(entry.valence, 4)
                 for entry in self.valence_history[-valence_points:]
@@ -474,6 +520,47 @@ def goal_similarity(
     )
 
 
+def is_restatement(payload: str, goal_text: str, threshold: float) -> bool:
+    """Whether a written payload is mostly the goal's own words handed back.
+
+    The self-evidence loop this closes was found while driving a directive
+    goal end to end (see docs/DECISIONS.md, Phase B): the circuit breaker's
+    forced `write_file` builds its file content out of the goal's title,
+    description, open questions and next actions, and the progress heuristic
+    then reads that content back as proof that those very questions and
+    actions were resolved. The entity writes a note about the work and the
+    note counts as the work — finding F2, in its purest form.
+
+    `word_overlap` is used in its natural direction here: what fraction of the
+    payload's content words the goal already contained. A payload that is
+    almost entirely the goal's vocabulary carries no new information about the
+    world, whoever wrote it; a genuinely new piece of writing does, and still
+    counts as evidence exactly as it always did.
+
+    Args:
+        payload: The prose the entity wrote.
+        goal_text: The goal's own words (title, description, questions, steps).
+        threshold: Fraction of the payload that must be the goal's own words.
+            Above 1.0 disables the guard, since a fraction cannot reach it.
+
+    Returns:
+        True when the payload should not count as evidence of progress.
+    """
+    if not payload.strip() or threshold > 1.0:
+        return False
+    return word_overlap(payload, goal_text) >= threshold
+
+
+def goal_own_text(goal: Goal) -> str:
+    """Everything the goal says about itself, as one string."""
+    return " ".join([
+        goal.title,
+        goal.description,
+        " ".join(goal.open_questions),
+        " ".join(a.description for a in goal.next_actions),
+    ])
+
+
 def extract_project_artifacts(*texts: str) -> list[str]:
     """Pull ~/projects paths out of tool args and outputs, deduplicated."""
     found: list[str] = []
@@ -585,6 +672,7 @@ class GoalSystem:
         goal = self._active_goal
         if goal is None:
             return None
+        top_action = goal.next_actions[0] if goal.next_actions else None
         return {
             "id": goal.id,
             "title": goal.title,
@@ -592,9 +680,19 @@ class GoalSystem:
             "open_questions": list(goal.open_questions[:3]),
             "next_actions": [a.description for a in goal.next_actions[:3]],
             "artifacts": list(goal.artifacts[:5]),
+            "artifacts_run": list(goal.artifacts_run[:5]),
             "ticks_invested": goal.ticks_invested,
             "recent_valence": goal.recent_valence(self._config.valence_window),
             "expression_hint": expression_active,
+            # The entity is told, at the point where it picks a tool, that its
+            # top step will not close by being written about. Without this the
+            # new rule is only visible as a step that mysteriously never
+            # completes — the F3 failure mode wearing different clothes.
+            "top_action_demands_execution": bool(
+                top_action is not None
+                and self._config.require_execution_evidence
+                and demands_execution(top_action.description, top_action.tool)
+            ),
         }
 
     # ── Snapshot continuity (refs live in the self-state snapshot) ────────
@@ -1388,32 +1486,86 @@ class GoalSystem:
         goal.valence_history = goal.valence_history[-100:]
 
         args_text = " ".join(str(v) for v in (tool_args or {}).values())
-        action_text = f"{tool_name or ''} {args_text} {outcome_text[:500]}"
+
+        # What the entity wrote is evidence of expression; it is only evidence
+        # about the WORLD when it says something the goal did not already say.
+        # A documentation payload that is mostly the goal's own words back is
+        # excluded from the evidence text — the write still happened, still
+        # counts as a progress entry, and still satisfied expression.
+        payload = documentation_payload(tool_name, tool_args)
+        restated = is_restatement(
+            payload, goal_own_text(goal), self._config.restatement_overlap_threshold,
+        )
+        # `claim_text` is everything the action said about itself, and answers
+        # "did this action look like it finished that step". `evidence_text`
+        # is what may actually close one. They differ only for a self-citing
+        # write, which is how a documented substitution stays countable
+        # instead of vanishing into "nothing matched".
+        claim_text = f"{tool_name or ''} {args_text} {outcome_text[:500]}"
+        if restated:
+            # Excluded by parameter NAME, not by comparing values: a tool with
+            # two payload parameters would otherwise match neither.
+            authored = set(documentation_payload_params(tool_name))
+            evidence_args = " ".join(
+                str(v) for k, v in (tool_args or {}).items() if k not in authored
+            )
+            evidence_text = f"{tool_name or ''} {evidence_args} {outcome_text[:500]}"
+        else:
+            evidence_text = claim_text
 
         touched = extract_project_artifacts(args_text, outcome_text[:500])
         new_artifacts = [a for a in touched if a not in goal.artifacts]
         goal.artifacts.extend(new_artifacts)
 
+        # Artifacts that RAN: the strongest competence evidence available from
+        # outside the entity. Recorded whether or not they were already known,
+        # because "this file exists" and "this file works" are different facts.
+        artifacts_ran = ran_artifacts(tool_name, tool_args) if success else []
+
         addressed: list[str] = []
         if success:
             remaining: list[str] = []
             for question in goal.open_questions:
-                if word_overlap(question, action_text) >= 0.6:
+                if word_overlap(question, evidence_text) >= 0.6:
                     addressed.append(question)
                 else:
                     remaining.append(question)
             goal.open_questions = remaining
 
         actions_done: list[str] = []
+        actions_withheld: list[str] = []
         if success and tool_name:
             remaining_actions: list[NextAction] = []
             for action in goal.next_actions:
                 tool_match = action.tool == tool_name
-                desc_match = word_overlap(action.description, action_text) >= 0.6
-                if tool_match or desc_match:
-                    actions_done.append(action.description)
-                else:
+                claimed = (
+                    tool_match
+                    or word_overlap(action.description, claim_text) >= 0.6
+                )
+                if not claimed:
                     remaining_actions.append(action)
+                    continue
+                # A step that asks for something to be RUN is not done because
+                # something was written about it. This is the tool-match rule
+                # from Build Plan 1 Phase 2, narrowed in the direction it was
+                # always biased: it can now only refuse to close a step, never
+                # close one it did not before.
+                if (self._config.require_execution_evidence
+                        and demands_execution(action.description, action.tool)
+                        and not is_execution_tool(tool_name)):
+                    actions_withheld.append(action.description)
+                    remaining_actions.append(action)
+                    continue
+                credited = (
+                    tool_match
+                    or word_overlap(action.description, evidence_text) >= 0.6
+                )
+                if not credited:
+                    # It only looked finished because the write handed the
+                    # goal its own words back.
+                    remaining_actions.append(action)
+                    continue
+                actions_done.append(action.description)
             goal.next_actions = remaining_actions
 
         entry = ProgressEntry(
@@ -1427,6 +1579,11 @@ class GoalSystem:
             questions_addressed=addressed,
             actions_done=actions_done,
             episode_ids=list(episode_ids or []),
+            artifacts_run=artifacts_ran,
+            actions_withheld=actions_withheld,
+            evidence_path=(
+                "restatement_excluded" if restated else "action_text"
+            ),
         )
         goal.progress_log.append(entry)
         goal.progress_log = goal.progress_log[-200:]
@@ -1435,10 +1592,17 @@ class GoalSystem:
 
         logger.info(
             "[goal] progress id=%s valence=%+.2f success=%s artifacts+%d "
-            "questions-%d actions-%d",
-            goal.id, valence, success, len(new_artifacts),
-            len(addressed), len(actions_done),
+            "ran=%d questions-%d actions-%d withheld=%d evidence=%s",
+            goal.id, valence, success, len(new_artifacts), len(artifacts_ran),
+            len(addressed), len(actions_done), len(actions_withheld),
+            entry.evidence_path,
         )
+        if actions_withheld:
+            logger.info(
+                "[doing] tick=%d goal=%s %s described but did not run: %s",
+                tick_number, goal.id, tool_name or "no tool",
+                "; ".join(a[:80] for a in actions_withheld),
+            )
         await self._log_event(
             "progress",
             goal=goal,
@@ -1450,6 +1614,13 @@ class GoalSystem:
                 "valence": valence,
                 "recent_valence": goal.recent_valence(self._config.valence_window),
                 "episode_ids": list(episode_ids or []),
+                # Phase D provenance, hoisted out of the entry so a log reader
+                # (and `prometheus analyze`) can count doing-vs-describing
+                # without unpacking the progress entry.
+                "tool_name": tool_name,
+                "artifacts_run": artifacts_ran,
+                "actions_withheld": actions_withheld,
+                "evidence_path": entry.evidence_path,
             },
         )
 

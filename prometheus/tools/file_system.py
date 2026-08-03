@@ -1,6 +1,7 @@
 """File system tool — allows the entity to read and write local files.
 
-Satisfies curiosity and competence drives through file interaction.
+Reading satisfies curiosity and competence; writing satisfies expression
+(writing about work is not the work — see `prometheus/core/execution.py`).
 Operations are restricted to a configurable base directory for safety.
 """
 
@@ -101,7 +102,12 @@ class FileWriteTool(BaseTool):
 
     @property
     def drives(self) -> list[str]:
-        return ["expression", "competence"]
+        # Expression only. Writing about work is expression; competence is
+        # paid for work that ran (see prometheus/core/execution.py, F2). The
+        # list also decides which drives a FAILED write frustrates, so leaving
+        # competence here would mean a failed write cost competence that a
+        # successful one never paid.
+        return ["expression"]
 
     @property
     def parameters(self) -> dict[str, Any]:

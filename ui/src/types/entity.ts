@@ -151,6 +151,9 @@ export interface GoalSummary {
   open_questions: number;
   next_actions: number;
   artifacts: number;
+  /** Artifacts that have actually executed — existing and working are
+   *  different facts about the same file. */
+  artifacts_run: number;
   ticks_invested: number;
   times_selected: number;
   times_paused: number;
@@ -159,6 +162,7 @@ export interface GoalSummary {
   questions: string[];
   actions: string[];
   artifact_paths: string[];
+  artifacts_run_paths: string[];
   valence_series: number[];
   progress_recent: { tick_number: number; timestamp: number; note: string }[];
   created_at: number;

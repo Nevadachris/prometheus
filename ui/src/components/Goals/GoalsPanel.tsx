@@ -115,6 +115,18 @@ function GoalCard({ goal, isActive, reviewMode, busy, onDecide }: GoalCardProps)
   );
   const statusColor = GOAL_STATUS_COLORS[goal.status] ?? '#64748b';
 
+  // Two path lists, one chip row: everything the goal produced, with the ones
+  // that actually executed marked. They overlap (a script under ~/projects is
+  // in both) and they diverge (a note is never run, a run script may live
+  // outside ~/projects), so the union is what tells the true story.
+  const ranPaths = new Set(goal.artifacts_run_paths ?? []);
+  const artifactChips = [
+    ...goal.artifact_paths,
+    ...(goal.artifacts_run_paths ?? []).filter(
+      (path) => !goal.artifact_paths.includes(path),
+    ),
+  ].map((path) => ({ path, ran: ranPaths.has(path) }));
+
   return (
     <motion.div
       layout
@@ -226,13 +238,19 @@ function GoalCard({ goal, isActive, reviewMode, busy, onDecide }: GoalCardProps)
                 </div>
               )}
 
-              {goal.artifact_paths.length > 0 && (
+              {artifactChips.length > 0 && (
                 <div className="flex flex-wrap gap-1">
-                  {goal.artifact_paths.map((path) => (
+                  {/* A file that has run is a different fact from a file that
+                      exists — the distinction this entity kept losing. */}
+                  {artifactChips.map(({ path, ran }) => (
                     <span
                       key={path}
-                      className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-bg-card text-accent-amber truncate max-w-full"
+                      title={ran ? 'has executed' : 'written, never run'}
+                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded bg-bg-card truncate max-w-full ${
+                        ran ? 'text-accent-green' : 'text-accent-amber'
+                      }`}
                     >
+                      {ran ? '▸ ' : ''}
                       {path}
                     </span>
                   ))}
@@ -258,7 +276,10 @@ function GoalCard({ goal, isActive, reviewMode, busy, onDecide }: GoalCardProps)
               <div className="flex items-center gap-3 text-[10px] text-text-muted pt-1">
                 <span>{goal.open_questions} questions</span>
                 <span>{goal.next_actions} actions</span>
-                <span>{goal.artifacts} artifacts</span>
+                <span>
+                  {goal.artifacts} artifacts
+                  {goal.artifacts_run > 0 && ` · ${goal.artifacts_run} ran`}
+                </span>
                 <span>selected ×{goal.times_selected}</span>
               </div>
             </div>
