@@ -17,9 +17,21 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from prometheus.llm.base import LLMProvider
-from prometheus.llm.prompt_builder import PromptBuilder, CognitiveContext
+from prometheus.llm.prompt_builder import (
+    PromptBuilder,
+    CognitiveContext,
+    tool_example_call,
+)
 
 logger = logging.getLogger(__name__)
+
+ARG_DOWNGRADE_PATH = "+arg_downgrade_wait"
+"""Provenance suffix appended to `parse_path` when unusable arguments turned a
+chosen tool call into a WAIT. Unchanged since it was introduced — old logs are
+counted by exactly this string, and `prometheus analyze` reads it to report how
+often a run's decisions died in validation."""
+
+_ARG_PREVIEW_CHARS = 200
 
 
 class ActionType:
@@ -29,6 +41,69 @@ class ActionType:
     MESSAGE = "message"
     WAIT = "wait"
     REST = "rest"
+
+
+class ArgDowngrade(BaseModel):
+    """Why a chosen tool call never ran.
+
+    The downgrade replaces the model's TOOL_USE decision with a WAIT, which
+    means the tool it picked and the arguments it sent are gone from the
+    decision by the time anything else sees it: the log recorded a WAIT with a
+    `+arg_downgrade_wait` suffix and no way to tell *which* call failed, and
+    the entity was told nothing at all. This record is what survives the
+    replacement — it is written into the JSONL event, carried into the next
+    tick's perception summary and decision prompt, and persisted with the
+    self-state so a restart cannot swallow the correction.
+    """
+
+    tool_name: str
+    missing_params: list[str] = Field(default_factory=list)
+    """The required parameters that were absent or empty after defaults."""
+    supplied_args: dict[str, str] = Field(default_factory=dict)
+    """What the model did send, as truncated previews — enough to see the
+    mistake (a `language` where `code` belonged), bounded so a large payload
+    cannot bloat the prompt, the event or the snapshot."""
+
+    def explain(self) -> str:
+        """One honest paragraph the entity can act on.
+
+        Names the tool, what was missing, what it actually sent, and a valid
+        call for that tool taken from the decision prompt's own examples —
+        one source, so the correction and the instructions cannot disagree.
+        """
+        missing = ", ".join(self.missing_params) or "required parameters"
+        supplied = ", ".join(sorted(self.supplied_args)) or "nothing"
+        lines = [(
+            f"You chose {self.tool_name}, but its tool_args were unusable: "
+            f"missing {missing} (you sent: {supplied}). The call was never "
+            f"made and the tick became a WAIT."
+        )]
+        example = tool_example_call(self.tool_name)
+        if example:
+            lines.append(f"A valid call looks like: {example}")
+        else:
+            lines.append(f"A valid call must fill in: {missing}.")
+        return "\n".join(lines)
+
+    def audit_dict(self) -> dict[str, Any]:
+        """The event payload — what was chosen and why it was refused."""
+        return {
+            "tool_name": self.tool_name,
+            "missing_params": list(self.missing_params),
+            "supplied_args": dict(self.supplied_args),
+        }
+
+
+def _preview_args(args: dict[str, Any]) -> dict[str, str]:
+    """Stringify and bound tool args for the downgrade record."""
+    preview: dict[str, str] = {}
+    for key, value in (args or {}).items():
+        try:
+            text = value if isinstance(value, str) else json.dumps(value)
+        except (TypeError, ValueError):
+            text = str(value)
+        preview[str(key)] = text[:_ARG_PREVIEW_CHARS]
+    return preview
 
 
 class Decision(BaseModel):
@@ -49,6 +124,10 @@ class Decision(BaseModel):
     # backed it. Surfaced in per-tick logs so overnight runs are diagnosable.
     parse_path: str = ""
     raw_output: str = ""
+    # Set only on a WAIT that used to be a tool call: what was chosen, and why
+    # it was refused. None on every other decision, which is what makes the
+    # next tick's explanation appear exactly when something went wrong.
+    arg_downgrade: ArgDowngrade | None = None
 
 
 def _extract_json_object(text: str) -> str | None:
@@ -209,7 +288,7 @@ class DecisionEngine:
             pp, ro = decision.parse_path, decision.raw_output
             validated = self._validate_tool_args(decision, available_tools)
             downgraded = validated.action_type != decision.action_type
-            validated.parse_path = (pp or "") + ("+arg_downgrade_wait" if downgraded else "")
+            validated.parse_path = (pp or "") + (ARG_DOWNGRADE_PATH if downgraded else "")
             validated.raw_output = validated.raw_output or ro
             decision = validated
 
@@ -332,6 +411,15 @@ class DecisionEngine:
                 reasoning=f"Wanted to use {tool_name} but missing parameters: {', '.join(still_missing)}",
                 confidence=0.3,
                 drives_addressed=decision.drives_addressed,
+                # The tool and the args die with the downgrade unless something
+                # keeps them. This is that something: it is what the log
+                # records, what the entity is told next tick, and the reason a
+                # rejected call is now correctable instead of invisible.
+                arg_downgrade=ArgDowngrade(
+                    tool_name=tool_name,
+                    missing_params=list(still_missing),
+                    supplied_args=_preview_args(args),
+                ),
             )
 
         decision.tool_args = filled_args

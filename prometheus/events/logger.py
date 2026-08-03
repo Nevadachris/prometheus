@@ -146,6 +146,37 @@ class EventLogger:
             trigger=trigger,
         )
 
+    async def log_decision_event(
+        self,
+        subtype: str,
+        reason: str,
+        data: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log something that happened *to* a decision after it was made.
+
+        The tick event records the decision the loop acted on. This records the
+        one it did not: an `arg_downgraded` event carries the tool the model
+        actually chose and the arguments that failed validation, both of which
+        the substituted WAIT throws away. Without it the log shows a tick whose
+        `parse_path` ends in `+arg_downgrade_wait` and whose `tool_name` is
+        null — the fact that something was refused, with no way to see what.
+
+        Args:
+            subtype: E.g. "arg_downgraded".
+            reason: Provenance — why the decision was changed (e.g.
+                "missing_required_params").
+            data: Event-specific payload (the chosen tool, the missing
+                parameters, the arguments the model sent).
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"decision.{subtype}",
+            data={"reason": reason, **(data or {})},
+            trigger=reason,
+            entity_id=entity_id,
+        )
+
     async def log_drive_event(
         self,
         drive_name: str,

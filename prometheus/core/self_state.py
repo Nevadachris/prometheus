@@ -42,7 +42,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from prometheus.core.drives import DRIVE_HARD_CAP, DriveSystem
 from prometheus.core.emotions import EmotionalState, EmotionSystem
+from prometheus.core.decision import ArgDowngrade
 from prometheus.core.identity import Identity, Relationship
+from prometheus.core.safety import WithheldAction
 from prometheus.memory.working import WorkingMemory, WorkingMemoryItem
 
 logger = logging.getLogger(__name__)
@@ -145,13 +147,28 @@ class LoopSnapshot(BaseModel):
     pending_tool_intent: str | None = None
     last_action_result: str | None = None
     last_tool_name: str | None = None
-    """The tool behind `last_action_result`. The pair is what the decision
+    """What produced `last_action_result` — the tool that ran, or the action
+    type ("rest" / "message") when none did. The pair is what the decision
     prompt's "WHAT JUST HAPPENED" block is built from, and a half-restored
     pair silently erases the block: the result would come back with no tool
     to attribute it to, and the entity would wake up unable to see the
     outcome it was in the middle of reacting to. Absent in Phase-1..6
     snapshots, which restore with no attribution — and therefore no block —
     exactly as they did before this field existed."""
+
+    last_arg_downgrade: ArgDowngrade | None = None
+    """The tool call the decision engine refused for unusable arguments, and
+    which the entity has not been told about yet. Persisted for the same reason
+    `last_tool_name` is: a correction the entity was owed on its next decision
+    is lost by a restart in between, and the entity then repeats the call it
+    was never told had failed. Absent in Phase-1..B snapshots."""
+
+    last_withheld_action: WithheldAction | None = None
+    """The action the rate limiter refused on the last decision. A restart
+    mid-brake would otherwise hand the entity back a spent budget with no
+    record of why it stopped acting — which is the misreading (`F4`) that made
+    a containment rail look like a personality trait. Absent in Phase-1..B
+    snapshots."""
 
     current_thought: ThoughtSnapshot | None = None
     used_actions: list[str] = Field(default_factory=list)

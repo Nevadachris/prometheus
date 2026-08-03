@@ -173,6 +173,7 @@ Every subsystem this README mentions, and what is actually wired.
 | Identity evolution (interests, values, narrative, trait drift) | **Built** | `core/identity.py` + background |
 | Circuit breaker, thought dampening, failed-action memory (commands and dead URLs) | **Built** | `core/consciousness.py` |
 | Safety rails — rate limiter, kill file, egress audit | **Built** | `core/safety.py`, `tools/audit.py` |
+| Honest feedback — a refused tool call and a rate-limited action explain themselves on the next tick | **Built** | `core/decision.py`, `core/safety.py`, `core/consciousness.py` |
 | LLM providers — anthropic, openai, openrouter, ollama, vllm | **Built** | `llm/` |
 | Two-endpoint topology (foreground / background GPUs) | **Built** | `config.py`, `llm/vllm.py` |
 | Tools — web_search, web_fetch, read_file, write_file, execute_code, journal, api_call, shell | **Built** | `tools/` |
@@ -268,9 +269,14 @@ When a tick does need to think:
 5. **Think** — generate the internal monologue with the full cognitive state
    injected: identity, goal, knowledge-graph facts, emotions, drives, memories.
 6. **Decide** — structured JSON decision, with a documented fallback chain.
-   Every decision records a `parse_path` saying how it was produced.
+   Every decision records a `parse_path` saying how it was produced. A call
+   whose arguments fail validation is refused rather than run — and the next
+   tick is told which tool, which parameters were missing, and what a valid
+   call for that tool looks like.
 7. **Act** — run the tool, send the message, or rest. Risky tools snapshot
-   state first; meaningful actions are charged to the rate limiter.
+   state first; meaningful actions are charged to the rate limiter, and an
+   action the limiter refuses becomes a rest that says it was refused rather
+   than one that looks chosen.
 8. **Reflect** — satisfy drives by outcome, appraise the result, write goal
    progress and valence.
 9. **Broadcast / log / persist** — WebSocket state to the Observer, a structured
@@ -310,7 +316,9 @@ half in this repo and half in the host configuration:
 
 **In the repo** — an action rate limiter (a configurable ceiling on meaningful
 tool actions per rolling hour, enforced at one choke point that even the
-circuit breaker passes through); a kill file (`touch data/STOP` snapshots state
+circuit breaker passes through, and visible to the entity: a braked action is
+reported as withheld rather than passing for a rest it chose); a kill file
+(`touch data/STOP` snapshots state
 and halts the loop and the background mind cleanly while the API stays up so
 you can inspect it); and an outbound audit that emits a `net_request` event
 with the full URL *before* every request any network tool makes.
@@ -556,6 +564,7 @@ Two things a fresh clone needs before the suite passes:
 - [x] Run analysis CLI and the observation framework
 - [x] Observer UI: Goals panel and Background Mind feed
 - [x] Directive channel: what you tell it becomes what it pursues
+- [x] Honest feedback: a rejected tool call says why, a braked action says it was braked
 
 **Next, in rough order**
 
