@@ -920,9 +920,13 @@ class TestLoopBootsOnVLLM:
         assert app.consciousness._last_decision.parse_path == "structured"
         assert foreground.last_structured_path == "guided_json"
         # Startup checks ran against the configured endpoint and were logged.
+        # Logs rotate per boot, so the file is `logs/events-<boot stamp>.jsonl`
+        # — one per run rather than one for all of them (Build Plan 2 Phase F).
         assert str(server.requests[0].url) == f"{BASE_URL}/models"
+        boot_logs = sorted((tmp_path / "logs").glob("events*.jsonl"))
+        assert boot_logs == [Path(app.event_logger.path).resolve()]
         events = [json.loads(line) for line in
-                  (tmp_path / "logs" / "events.jsonl").read_text().splitlines() if line.strip()]
+                  boot_logs[0].read_text().splitlines() if line.strip()]
         types = {e["event_type"] for e in events}
         assert {"llm.health", "llm.prewarm"} <= types
 

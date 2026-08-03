@@ -183,6 +183,7 @@ Every subsystem this README mentions, and what is actually wired.
 | Emotional model — PAD + 8 discrete, appraisal | **Built** | `core/emotions.py` |
 | Working memory (capacity-bounded, dedupes repeats on add) | **Built** | `memory/working.py`, `core/similarity.py` |
 | Episodic memory (ChromaDB) + mood-congruent recall | **Built** | `memory/episodic.py` |
+| Quiet embeddings in containers — the ONNX session's thread count is set explicitly, so onnxruntime writes no failed affinity plan to stderr | **Built** | `memory/onnx_threads.py` |
 | Semantic memory (SQLite graph) — written *and* read | **Built** | `memory/semantic.py` |
 | Dreaming — LLM-composed, stored as episodes | **Built** | `memory/dreaming.py` |
 | Goal layer — selection, spawning, pause/abandon, review mode | **Built** | `core/goals.py` |
@@ -198,8 +199,8 @@ Every subsystem this README mentions, and what is actually wired.
 | Two-endpoint topology (foreground / background GPUs) | **Built** | `config.py`, `llm/vllm.py` |
 | Tools — web_search, web_fetch, read_file, write_file, execute_code, journal, api_call, shell | **Built** | `tools/` |
 | Chat with rolling conversation history | **Built** | `core/consciousness.py`, `core/thought.py` |
-| JSONL event log (every subsystem, with provenance fields) | **Built** | `events/logger.py` |
-| Run analysis CLI (`prometheus analyze`) | **Built** | `analysis.py` |
+| JSONL event log (every subsystem, with provenance fields), one file per boot | **Built** | `events/logger.py` |
+| Run analysis CLI (`prometheus analyze`) — merges a night of per-boot logs | **Built** | `analysis.py` |
 | Observer UI — 8 panels, live over WebSocket | **Built** | `ui/` |
 | Ebbinghaus forgetting curve over stored episodes | **Partial** — low-importance items are dropped at consolidation and old episodes are compressed by the background mind, but `ConsolidationEngine.apply_forgetting()` has no caller | `memory/consolidation.py` |
 | Procedural memory ("how I do things") | **Not wired** — the class exists and is instantiated; nothing reads or writes it | `memory/procedural.py` |
@@ -406,15 +407,23 @@ first.
 
 ## Analysing a run
 
-Every run writes `logs/events.jsonl`. `prometheus analyze` turns it into the
-run's statistics — the same computations the host watchdog uses for its anomaly
+Every boot writes its own log — `logs/events-<UTC boot stamp>.jsonl` — so a
+night of restarts leaves one file per run rather than one file that silently
+contains all of them. `prometheus analyze` merges whatever you give it into one
+report, using the same computations the host watchdog uses for its anomaly
 checks, so there is one definition of "anomalous" rather than two:
 
 ```bash
-prometheus analyze logs/events.jsonl            # the run report
-prometheus analyze logs/events.jsonl --json     # machine-readable
-prometheus analyze logs/events.jsonl --since 2h # a window inside the run
+prometheus analyze                          # every boot in logs/, merged
+prometheus analyze logs/events-2026080*     # one evening of a longer archive
+prometheus analyze logs/a.jsonl logs/b.jsonl --json
+prometheus analyze --since 2h               # a window inside the run
 ```
+
+Files are merged by event timestamp rather than by argument order, and the
+report keeps a per-file breakdown, so the boots inside a night stay countable
+instead of averaging into one long run — cadence is pooled *within* boots, so
+the time the entity was down is never counted as time it spent ticking.
 
 It reports decision counts by `parse_path` and the **forced-action rate**;
 goal-tagged versus untagged decisions; drive trajectories in wall-clock seconds
@@ -423,7 +432,8 @@ with sparklines; continuous valence/arousal/dominance statistics (with mood
 measurement); tool frequency and failure rates; background-mind and
 identity-mutation counts; continuity statistics (how often runs resumed versus
 cold-booted); and the safety rails' activity. A log it cannot fully parse
-degrades to warnings rather than exceptions.
+degrades to warnings rather than exceptions, and a pre-rotation
+`logs/events.jsonl` from an older run still analyses exactly as it did.
 
 ---
 
@@ -511,7 +521,7 @@ prometheus/
 │   │   ├── execution.py     # doing vs. describing (F2)
 │   │   ├── similarity.py    # one definition of "how alike is this text"
 │   ├── memory/              # working, episodic, semantic, procedural,
-│   │                        # consolidation, dreaming
+│   │                        # consolidation, dreaming, onnx_threads
 │   ├── llm/                 # base, anthropic, openai, openrouter, ollama,
 │   │                        # vllm, prompt_builder
 │   ├── tools/               # registry, base, web_search, web_fetch,
@@ -520,7 +530,7 @@ prometheus/
 │   ├── api/                 # FastAPI routes + WebSocket
 │   └── events/              # event bus + JSONL logger
 ├── ui/                      # React + Vite Observer
-├── tests/                   # ~800 tests
+├── tests/                   # ~1,300 tests
 ├── docs/
 │   ├── BUILD_PLAN.md        # the phased plan this repo was built to
 │   ├── DECISIONS.md         # every nontrivial judgment call, with reasoning
@@ -540,10 +550,12 @@ pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-Over 800 tests, green. They include a real `kill -9` subprocess restart, mock LLM
-providers driving the full loop, AST assertions that the vLLM provider contains
-no URL other than the configured one, and end-to-end coverage of goal review
-mode through its HTTP endpoints.
+Over 1,290 tests, green. They include a real `kill -9` subprocess restart, mock
+LLM providers driving the full loop, AST assertions that the vLLM provider
+contains no URL other than the configured one, a 1,200-tick drive simulation
+with a control that proves it has teeth, two real boots asserting they leave
+two log files, and end-to-end coverage of goal review mode through its HTTP
+endpoints.
 
 Two things a fresh clone needs before the suite passes:
 
@@ -593,6 +605,7 @@ Two things a fresh clone needs before the suite passes:
 - [x] Honest feedback: a rejected tool call says why, a braked action says it was braked
 - [x] Doing vs. describing: writing about a task no longer pays for doing it
 - [x] Memory and identity hygiene: placeholder self-revisions are refused, repeated thoughts stop accumulating, drives are calibrated to the cadence runs actually hit
+- [x] Operational quality of life: one event log per boot, `prometheus analyze` merges a whole night, and containers stop drowning in onnxruntime affinity warnings
 
 **Next, in rough order**
 

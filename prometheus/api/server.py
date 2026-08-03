@@ -22,6 +22,7 @@ from prometheus.core.emotions import EmotionSystem
 from prometheus.core.identity import Identity
 from prometheus.memory.working import WorkingMemory
 from prometheus.memory.episodic import EpisodicMemory
+from prometheus.memory.onnx_threads import configure_onnx_threads
 from prometheus.memory.semantic import SemanticMemory
 from prometheus.memory.procedural import ProceduralMemory
 from prometheus.tools.registry import ToolRegistry
@@ -96,9 +97,20 @@ class PrometheusApp:
 
         config = self.config
 
-        # Event system
+        # Event system. With rotation on, this boot gets its own log file
+        # beside the configured path, so a night of restarts leaves one file
+        # per run rather than one file containing all of them; the first line
+        # of the file says which boot wrote it.
         self.event_bus = EventBus(namespace="prometheus")
-        self.event_logger = EventLogger(log_path=config.logging.event_log_path)
+        self.event_logger = EventLogger(
+            log_path=config.logging.event_log_path,
+            rotate_per_boot=config.logging.rotate_per_boot,
+        )
+        logger.info(
+            "[events] writing this boot's events to %s (rotate_per_boot=%s)",
+            self.event_logger.path, config.logging.rotate_per_boot,
+        )
+        await self.event_logger.log_opened()
 
         # LLM providers, one per resolved endpoint. The foreground mind
         # (thoughts, decisions, chat) runs on `primary`; the background mind
@@ -135,7 +147,11 @@ class PrometheusApp:
             background_llm = llm
         self.background_llm = background_llm
 
-        # Memory systems
+        # Memory systems. The thread count has to be set before anything
+        # creates an ONNX session — ChromaDB builds one lazily for its
+        # embedding model, and onnxruntime's default writes a failed affinity
+        # plan to stderr for every worker thread inside a container.
+        configure_onnx_threads(config.memory.onnx_intra_op_threads)
         episodic = EpisodicMemory(db_path=config.memory.episodic_db_path)
         semantic = SemanticMemory(db_path=config.memory.semantic_db_path)
 

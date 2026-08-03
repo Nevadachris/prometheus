@@ -3,7 +3,11 @@
 import argparse
 import logging
 import sys
-from pathlib import Path
+
+# What `prometheus analyze` reads when told nothing else. One glob covers both
+# eras: `logs/events-<boot stamp>.jsonl` for a rotated deployment, and a
+# pre-rotation `logs/events.jsonl` for an archived run.
+DEFAULT_LOG_PATTERN = "logs/events*.jsonl"
 
 
 def cli() -> None:
@@ -46,9 +50,15 @@ def cli() -> None:
     )
     analyze_parser.add_argument(
         "event_log",
-        nargs="?",
-        default="logs/events.jsonl",
-        help="Path to the JSONL event log (default: logs/events.jsonl)",
+        nargs="*",
+        default=None,
+        help=(
+            "JSONL event logs to analyze: paths, globs (quoted or not) or a "
+            "directory of them. Logs rotate per boot, so several files are "
+            "normal — they are merged chronologically into one report. "
+            f"Default: {DEFAULT_LOG_PATTERN}, which matches both the rotated "
+            "files and a pre-rotation logs/events.jsonl."
+        ),
     )
     analyze_parser.add_argument(
         "--json",
@@ -59,7 +69,7 @@ def cli() -> None:
         "--since",
         default=None,
         help=(
-            "Only analyze the last window of the log — a duration (90s, 30m, "
+            "Only analyze the last window of the logs — a duration (90s, 30m, "
             "4h, 2d) or an ISO-8601 timestamp. This is the watchdog's window."
         ),
     )
@@ -92,7 +102,9 @@ def _analyze(args: argparse.Namespace) -> int:
     import time
     from datetime import datetime
 
-    from prometheus.analysis import analyze_file, format_report, parse_duration
+    from prometheus.analysis import (
+        analyze_files, format_report, parse_duration, resolve_log_paths,
+    )
 
     since: float | None = None
     if args.since:
@@ -110,13 +122,22 @@ def _analyze(args: argparse.Namespace) -> int:
                 return 1
             since = parsed.timestamp()
 
-    log_path = Path(args.event_log)
-    if not log_path.exists():
-        print(f"error: no such event log: {log_path}", file=sys.stderr)
+    patterns = args.event_log or [DEFAULT_LOG_PATTERN]
+    missing: list[str] = []
+    log_paths = resolve_log_paths(patterns, missing=missing)
+    if not log_paths:
+        print(
+            f"error: no such event log: {', '.join(missing) or DEFAULT_LOG_PATTERN}",
+            file=sys.stderr,
+        )
         return 1
+    for pattern in missing:
+        # Some logs were found, so this is a warning, not a failure: a typo or
+        # a not-yet-shipped file must not cost the operator the other seven.
+        print(f"warning: matched no event log: {pattern}", file=sys.stderr)
 
-    analysis = analyze_file(
-        log_path, since=since, series_points=args.series_points,
+    analysis = analyze_files(
+        log_paths, since=since, series_points=args.series_points,
     )
 
     if args.json:

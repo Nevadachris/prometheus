@@ -198,33 +198,39 @@ What is worth restoring lives in the container: `data/self_state.json`
 
 ## 6. Watchdog — heartbeat and anomaly rate, and the STOP file
 
-A host-side cron job watches the event log and pulls the brake. It reads
-`logs/events.jsonl` and creates `data/STOP` when the entity is either dead or
-too busy:
+A host-side cron job watches the event log and pulls the brake. It reads the
+newest file in `logs/` and creates `data/STOP` when the entity is either dead
+or too busy:
 
 ```bash
 #!/usr/bin/env bash
 # /usr/local/bin/prometheus-watchdog   — run every 5 minutes from cron
 set -euo pipefail
 ROOT=/opt/prometheus
-LOG="$ROOT/logs/events.jsonl"
 STOP="$ROOT/data/STOP"
 ANALYZE="$ROOT/venv/bin/prometheus"           # the entity's own venv
+
+# Logs rotate per boot (logging.rotate_per_boot), so there is no fixed
+# filename to watch: the running entity is writing the NEWEST
+# logs/events-<stamp>.jsonl. Take the two newest — a restart inside the
+# window puts the last 30 minutes across two files.
+mapfile -t LOGS < <(ls -t "$ROOT"/logs/events*.jsonl 2>/dev/null | head -2)
 
 [[ -e "$STOP" ]] && exit 0                       # already stopped
 
 # 1. Heartbeat: the log must have been written to in the last 10 minutes.
 #    Deliberately dependency-free — this check has to work even if the
 #    package is broken, which is one of the things it is watching for.
-if [[ ! -f "$LOG" ]] || (( $(date +%s) - $(stat -c %Y "$LOG") > 600 )); then
+if (( ${#LOGS[@]} == 0 )) || (( $(date +%s) - $(stat -c %Y "${LOGS[0]}") > 600 )); then
     echo "watchdog: event log stale ($(date -Is))" > "$STOP"
     exit 0
 fi
 
 # 2. Anomaly rate: same computations the run reports use, over a 30-minute
-#    window. `prometheus analyze` reads the log only — no config, no network,
-#    no contact with the running process.
-STATS=$("$ANALYZE" analyze "$LOG" --since 30m --json)
+#    window. `prometheus analyze` reads the logs only — no config, no network,
+#    no contact with the running process — and merges the files it is given
+#    chronologically, so a restart mid-window is one set of numbers.
+STATS=$("$ANALYZE" analyze "${LOGS[@]}" --since 30m --json)
 ACTIONS=$(jq -r '.tools.total_uses'                <<<"$STATS")
 FAILS=$(  jq -r '.tools.failure_rate     // 0'     <<<"$STATS")
 FORCED=$( jq -r '.decisions.forced_action_rate // 0' <<<"$STATS")
@@ -238,13 +244,20 @@ elif awk "BEGIN{exit !($FORCED > 0.9 && $ACTIONS > 20)}"; then
 fi
 ```
 
+Note the upgrade hazard if you are coming from a single-file deployment: a
+watchdog that still stats a hardcoded `logs/events.jsonl` will find nothing
+once rotation is on, decide the entity is dead, and write the STOP file. That
+fails in the safe direction and says so in `data/STOP`, but it will stop a
+healthy entity — fix the path before the first rotated boot, or set
+`logging.rotate_per_boot: false` until you have.
+
 Three notes on this script. The heartbeat check stays crude on purpose: its
 job is to be dumb, dependency-free and always correct about "is it alive". The
 anomaly checks call `prometheus analyze` (`prometheus/analysis.py`), so the
 brake fires on the same definition of "too busy", "mostly failing" and "not
 actually choosing" that the run reports and the observation papers use — one
 implementation, not two that can disagree. And the thresholds above are
-starting points: run `prometheus analyze logs/events.jsonl` after a normal
+starting points: run `prometheus analyze` after a normal
 night and set them from what that run actually did.
 
 Whatever the watchdog writes into `data/STOP` is recorded verbatim in the
@@ -265,8 +278,38 @@ the entity cannot write:
 ```
 
 Pull rather than push: a pull needs no credentials on the LXC, which is the
-whole point. Rotate on the entity's side (`logrotate` with `copytruncate` is
-fine — the logger appends and flushes per event).
+whole point.
+
+### One file per boot
+
+The entity rotates its own log: each boot writes
+`logs/events-<UTC boot stamp>.jsonl` and never appends to a previous run's
+file. So `ls logs/` is the night's boot history — chronological, because the
+stamp is fixed-width UTC — and a file that stops growing is a process that
+stopped. A `logrotate` rule is no longer needed and would only cut runs in
+half; if you want size control, delete or archive whole files.
+
+`prometheus analyze` takes several files, a glob or the directory and merges
+them chronologically into one report, with a per-file breakdown so the boots
+stay countable:
+
+```bash
+prometheus analyze                          # default: logs/events*.jsonl
+prometheus analyze logs/                    # same thing, spelled differently
+prometheus analyze logs/events-20260803T0*  # one evening of a longer archive
+```
+
+The report's `LOGS MERGED` section lists each file with its ticks and its span,
+and cadence (`s/tick`) is pooled *within* boots so the time the entity was down
+is not counted as time it spent ticking. `covered_seconds` in `--json` is what
+the logs actually witnessed; the difference from `duration_seconds` is downtime.
+
+Two operational consequences. Anything watching a fixed filename must follow
+the newest match instead — the watchdog in §6 does, and `tail -f "$(ls -t
+logs/events*.jsonl | head -1)"` is the interactive form. And archived
+single-file logs still analyze exactly as they did: the default glob matches
+`logs/events.jsonl` too, and a log with no rotation in it reports one segment.
+Set `logging.rotate_per_boot: false` to go back to one appended file.
 
 ---
 
@@ -340,7 +383,7 @@ credentials, and the destination is what the audit is for.
 
 ```bash
 # every destination the entity reached tonight, most frequent first
-jq -r 'select(.event_type=="net_request") | .data.host' logs/events.jsonl \
+jq -r 'select(.event_type=="net_request") | .data.host' logs/events*.jsonl \
   | sort | uniq -c | sort -rn
 ```
 
@@ -363,7 +406,7 @@ block; failures are still recorded, so the warnings remain.
 ```bash
 # pages the entity kept reaching for after they died
 jq -r 'select(.event_type=="tool.fetch_suppressed") | .data.url_key' \
-  logs/events.jsonl | sort | uniq -c | sort -rn
+  logs/events*.jsonl | sort | uniq -c | sort -rn
 ```
 
 ### Writing about a task is not doing it
@@ -394,10 +437,10 @@ restores the pre-Phase-D behaviour exactly.
 ```bash
 # steps the entity described instead of running, and what it was using
 jq -r 'select(.event_type=="goal.progress" and (.data.actions_withheld|length)>0)
-       | .data.tool_name' logs/events.jsonl | sort | uniq -c | sort -rn
+       | .data.tool_name' logs/events*.jsonl | sort | uniq -c | sort -rn
 
 # the counterpart number: files it actually got to run
-prometheus analyze logs/events.jsonl | grep "doing vs describing"
+prometheus analyze | grep "doing vs describing"
 ```
 
 A run where `steps withheld` climbs while `artifacts run` stays at zero is an
@@ -426,9 +469,9 @@ refused regardless.
 # what the model tried to write into the self, and why it was refused
 jq -r 'select(.event_type=="identity.mutation_rejected")
        | "\(.data.field)\t\(.data.rejection_reason)\t\(.data.rejected_value)"' \
-  logs/events.jsonl
+  logs/events*.jsonl
 
-prometheus analyze logs/events.jsonl | grep -A3 "identity mutations"
+prometheus analyze | grep -A3 "identity mutations"
 ```
 
 A run whose reflections are *all* refused is a model returning the template
@@ -448,9 +491,9 @@ boosts that item instead, and records the merge.
 ```bash
 # how much the entity is repeating itself, and what it keeps coming back to
 jq -r 'select(.event_type=="memory.working_deduped")
-       | "\(.data.repeats)\t\(.data.content)"' logs/events.jsonl | sort -rn | head
+       | "\(.data.repeats)\t\(.data.content)"' logs/events*.jsonl | sort -rn | head
 
-prometheus analyze logs/events.jsonl | grep -A3 "working-memory merges"
+prometheus analyze | grep -A3 "working-memory merges"
 ```
 
 A single item with a repeat count in the dozens is the entity circling; the
@@ -526,8 +569,8 @@ Two operational consequences:
 Every message assessed is logged, whichever way it went:
 
 ```bash
-tail -f logs/events.jsonl | jq -c 'select(.event_type|startswith("directive"))'
-prometheus analyze logs/events.jsonl | sed -n '/DIRECTIVES/,/^$/p'
+tail -f "$(ls -t logs/events*.jsonl | head -1)" | jq -c 'select(.event_type|startswith("directive"))'
+prometheus analyze | sed -n '/DIRECTIVES/,/^$/p'
 ```
 
 `directive.detected` carries the verdict, the confidence, the detection path
@@ -645,9 +688,12 @@ Before an unattended run:
 - [ ] SSH forced-command wrapper is in place and logging; the key has no PTY,
       no forwarding, no `sudo` (§4).
 - [ ] Nightly `vzdump` is scheduled and a restore has been tested once (§5).
-- [ ] Watchdog cron is installed and its STOP path matches
-      `safety.kill_file_path` (§6).
-- [ ] Log shipping is pulling every 15 minutes (§7).
+- [ ] Watchdog cron is installed, its STOP path matches
+      `safety.kill_file_path`, and it follows the *newest* `logs/events*.jsonl`
+      rather than a fixed filename — logs rotate per boot, and a watchdog left
+      pointing at `logs/events.jsonl` will stop a healthy entity (§6, §7).
+- [ ] Log shipping is pulling every 15 minutes, and pulls whole files rather
+      than a fixed name (§7).
 - [ ] `safety.rate_limit_enabled: true` and `max_actions_per_hour` is sane for
       the night (§8).
 - [ ] `goals.review_mode` deliberately set — on if nobody is watching (§8, §9).
@@ -663,16 +709,62 @@ Before an unattended run:
 During a run:
 
 ```bash
-tail -f logs/events.jsonl | jq -c 'select(.event_type|startswith("safety"))'
+tail -f "$(ls -t logs/events*.jsonl | head -1)" | jq -c 'select(.event_type|startswith("safety"))'
 journalctl -u prometheus -f | grep -E '\[safety\]|\[net\]'
 curl -s localhost:8000/api/safety | jq
 ```
 
-After a run: keep the events file. It is the run's only evidence, and
-`prometheus analyze` turns it into the run's statistics:
+After a run: keep the events files — one per boot, and together the run's only
+evidence. `prometheus analyze` turns them into the run's statistics:
 
 ```bash
-prometheus analyze logs/events.jsonl            # the run report
-prometheus analyze logs/events.jsonl --json     # the same numbers, machine-readable
-prometheus analyze logs/events.jsonl --since 2h # just the last two hours
+prometheus analyze            # the run report (default: logs/events*.jsonl)
+prometheus analyze --json     # the same numbers, machine-readable
+prometheus analyze --since 2h # just the last two hours
 ```
+
+---
+
+## 11. Container noise: onnxruntime's affinity warnings
+
+Episodic memory is ChromaDB, which embeds with `all-MiniLM-L6-v2` under
+onnxruntime. Left at its defaults, ORT sizes its thread pool from the CPU count
+it can see and then pins each worker thread to a core — and in an LXC whose
+cpuset does not match that count, every pin fails and every failure is written
+to stderr, per thread, per session:
+
+```
+[E:onnxruntime:, env.cc:… ThreadMain] pthread_setaffinity_np failed for
+thread: 1234, index: 0, mask: {…}, error code: 22 error msg: Invalid argument.
+Specify the number of threads explicitly so the affinity is not set.
+```
+
+It is noise, not a fault — embeddings are computed correctly — but it buries
+the `[safety]`, `[net]` and per-tick INFO lines this document tells you to
+watch, and it is not suppressed by ChromaDB's own log level, because the
+message goes through onnxruntime's *default* logger rather than the session's.
+
+**What the process does about it.** `memory.onnx_intra_op_threads` (default 1)
+is applied before the first embedding session is built
+(`prometheus/memory/onnx_threads.py`): with the thread count set explicitly ORT
+builds no affinity plan at all, which is the advice in its own error message.
+The boot logs one line saying so:
+
+```
+[onnx] onnx sessions will use intra_op_num_threads=1 (path=configured)
+```
+
+If that line says `path=unsupported` — an onnxruntime build this cannot
+configure — or you see the warnings anyway, the container-side workarounds are:
+
+```bash
+# Give the container a cpuset that matches what it can count (Proxmox LXC):
+pct set <vmid> --cores 4                 # and, in /etc/pve/lxc/<vmid>.conf:
+                                         # lxc.cgroup2.cpuset.cpus: 0-3
+# Or start the process pinned, so the mask it inherits is the one it counts:
+taskset -c 0-3 /opt/prometheus/venv/bin/prometheus start
+```
+
+Setting `memory.onnx_intra_op_threads: 0` restores onnxruntime's own default
+(and the noise). Raising ORT's log severity is deliberately *not* offered: the
+failure is logged at ERROR, so silencing it would silence real errors too.

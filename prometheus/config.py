@@ -259,6 +259,20 @@ class MemoryConfig(BaseModel):
     forgetting_curve_rate: float = 0.01
     importance_threshold: float = 0.3
 
+    onnx_intra_op_threads: int = 1
+    """Threads per onnxruntime session for ChromaDB's embedding model.
+
+    Left at onnxruntime's default (0 = auto), ORT sizes its thread pool from
+    the visible CPU count and pins each worker to a core; in a container whose
+    cpuset it cannot honour, every pin fails and every failure is written to
+    stderr — a warning per thread, per session, that ChromaDB's own log level
+    does not suppress. Setting the count explicitly makes ORT skip the affinity
+    plan entirely, which is onnxruntime's own advice in the error message.
+
+    1 is ample for a 22M-parameter sentence embedder and keeps the cores for
+    the rest of the entity. 0 restores onnxruntime's default and the noise with
+    it (`prometheus/memory/onnx_threads.py`, docs/OPERATIONS.md §11)."""
+
 
 class ConsciousnessConfig(BaseModel):
     """Consciousness loop configuration."""
@@ -637,6 +651,21 @@ class LoggingConfig(BaseModel):
     level: str = "INFO"
     event_log_path: str = "logs/events.jsonl"
     structured: bool = True
+
+    rotate_per_boot: bool = True
+    """Give each boot its own event log, derived from `event_log_path`.
+
+    On (the default), a boot writes `logs/events-<UTC stamp>.jsonl` instead of
+    appending to `logs/events.jsonl`, so one file is one run. Off, every boot
+    appends to the configured path — which is what produced a single archived
+    log silently containing an entire night across eight boots.
+
+    `prometheus analyze` takes several paths, a glob or a directory and merges
+    them chronologically, so the whole night still reads as one report; its
+    default argument (`logs/events*.jsonl`) matches both the rotated files and
+    a pre-rotation single log. Anything that watches a fixed filename — the
+    watchdog's heartbeat `stat`, a `tail -f` — must follow the newest match
+    instead (docs/OPERATIONS.md §6)."""
 
 
 class SearchConfig(BaseModel):

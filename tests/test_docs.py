@@ -25,6 +25,7 @@ OPERATIONS = REPO / "docs" / "OPERATIONS.md"
 RUNTIME_PATHS = {
     "logs/events.jsonl", "data/self_state.json", "data/goals.db", "data/STOP",
     "config.yaml", "data/semantic.db", "data/chroma",
+    "logs/events-<UTC boot stamp>.jsonl",
 }
 
 
@@ -194,6 +195,32 @@ class TestReadmeAccuracy:
             f"README advertises unimplemented commands: {commands - {'start', 'analyze'}}"
         )
 
+    def test_the_log_rotation_claim_matches_the_default(self, readme: str) -> None:
+        """The README says one log per boot; the config has to agree."""
+        from prometheus.config import LoggingConfig
+
+        assert LoggingConfig().rotate_per_boot is True
+        section = readme.split("## Analysing a run", 1)[1].split("\n## ", 1)[0]
+        assert "boot" in section.lower()
+        assert "events-" in section, "the rotated filename shape is not shown"
+        # …and the analyzer really does take more than one file.
+        from prometheus.analysis import analyze_files, resolve_log_paths
+
+        assert callable(analyze_files) and callable(resolve_log_paths)
+
+    def test_the_status_table_covers_this_build_plans_work(self, readme: str) -> None:
+        """Every Build Plan 2 phase left something the table has to name."""
+        table = readme.split("## Implementation status", 1)[1].split("\n## ", 1)[0]
+        for claim in (
+            "core/directives.py",      # B — the directive channel
+            "core/decision.py",        # C — honest feedback
+            "core/execution.py",       # D — doing vs. describing
+            "core/similarity.py",      # E — one Jaccard
+            "memory/onnx_threads.py",  # F — quiet embeddings in containers
+        ):
+            assert claim in table, f"the status table omits {claim}"
+        assert "one file per boot" in table.lower()
+
 
 class TestObservationsFramework:
     """docs/observations/README.md is a specification, not a summary."""
@@ -286,3 +313,31 @@ class TestOperationsDoc:
         assert "directive.detected" in operations
         # The review-mode hole is stated where review mode is discussed.
         assert "exempt" in operations.lower()
+
+    def test_documents_per_boot_log_rotation(self, operations: str) -> None:
+        """Rotation moves the file the operator's tooling watches."""
+        assert "logging.rotate_per_boot" in operations
+        assert "events-" in operations
+        # Anything that stats a fixed filename has to be told to follow the
+        # newest one instead — including the watchdog this document ships.
+        section = operations.split("## 6.", 1)[1].split("\n## ", 1)[0]
+        script = section.split("```bash", 1)[1].split("```", 1)[0]
+        assert "events*.jsonl" in script
+        assert "logs/events.jsonl" not in script, (
+            "the watchdog still stats a filename rotation no longer writes"
+        )
+        # The upgrade hazard is stated in prose, since a watchdog left pointing
+        # at the old path will stop a healthy entity.
+        assert "logs/events.jsonl" in section
+
+    def test_documents_the_onnx_workaround(self, operations: str) -> None:
+        """Phase F's other half: what the process does, and what the operator
+        does if it is not enough."""
+        from prometheus.config import MemoryConfig
+
+        assert "memory.onnx_intra_op_threads" in operations
+        assert str(MemoryConfig().onnx_intra_op_threads) in operations
+        assert "onnxruntime" in operations
+        assert "pthread_setaffinity_np" in operations
+        # A workaround the operator can apply outside the repo, per the phase.
+        assert "cpuset" in operations or "taskset" in operations

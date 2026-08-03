@@ -2,6 +2,14 @@
 
 Captures every significant cognitive event for future ML training:
 drive threshold crossings, decisions, tool usage, outcomes.
+
+One log file per boot. `logs/events.jsonl` is the *configured* path; with
+rotation on (the default in `config.yaml`) each boot derives its own file from
+it — `logs/events-20260803T053300Z.jsonl` — so a night of eight restarts leaves
+eight files instead of one that silently contains eight runs. The stamp is UTC
+and fixed-width, so a directory listing sorts chronologically, and
+`prometheus analyze` takes several files or a glob and merges them back into
+one run report (`prometheus/analysis.py`).
 """
 
 import json
@@ -14,6 +22,55 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+# UTC, fixed width, no separators: `events-20260803T053300Z.jsonl`. Lexical
+# order is chronological order, which is what makes `logs/events*.jsonl` a
+# usable default for the analyzer and `ls` a usable index for an operator.
+BOOT_STAMP_FORMAT = "%Y%m%dT%H%M%SZ"
+
+# How many same-second boots get their own file before we give up and append.
+# A restart loop under `Restart=on-failure` can boot twice inside one second,
+# and two boots sharing a file is the exact conflation rotation exists to end.
+_MAX_SAME_SECOND_BOOTS = 100
+
+
+def boot_stamp(boot_time: float | None = None) -> str:
+    """Format a boot time as the stamp that names its log file."""
+    moment = (
+        datetime.fromtimestamp(boot_time, tz=timezone.utc)
+        if boot_time is not None
+        else datetime.now(timezone.utc)
+    )
+    return moment.strftime(BOOT_STAMP_FORMAT)
+
+
+def boot_log_path(base_path: str | Path, boot_time: float | None = None) -> Path:
+    """Derive this boot's own log file from the configured log path.
+
+    `logs/events.jsonl` becomes `logs/events-<stamp>.jsonl`. If that name is
+    already taken — two boots inside the same second — a `-2`, `-3`, ... suffix
+    is appended rather than sharing the file, because the whole point of
+    rotation is that one file is one boot.
+
+    Args:
+        base_path: The configured `logging.event_log_path`.
+        boot_time: Unix timestamp of this boot; now when omitted.
+
+    Returns:
+        The path this boot should write to. Not created here.
+    """
+    base = Path(base_path)
+    stamp = boot_stamp(boot_time)
+    candidate = base.with_name(f"{base.stem}-{stamp}{base.suffix}")
+    if not candidate.exists():
+        return candidate
+    for attempt in range(2, _MAX_SAME_SECOND_BOOTS + 1):
+        candidate = base.with_name(f"{base.stem}-{stamp}-{attempt}{base.suffix}")
+        if not candidate.exists():
+            return candidate
+    # Pathological: a hundred boots in one second. Appending is worse than a
+    # fresh file and better than failing to log at all.
+    return base.with_name(f"{base.stem}-{stamp}{base.suffix}")
 
 
 class CognitiveEvent(BaseModel):
@@ -37,10 +94,75 @@ class EventLogger:
     This format is directly consumable by ML training pipelines.
     """
 
-    def __init__(self, log_path: str = "logs/events.jsonl") -> None:
-        self._log_path = Path(log_path)
+    def __init__(
+        self,
+        log_path: str = "logs/events.jsonl",
+        *,
+        rotate_per_boot: bool = False,
+        boot_time: float | None = None,
+    ) -> None:
+        """Open (lazily) the log this process will write.
+
+        Args:
+            log_path: The configured path. Written to verbatim unless rotating.
+            rotate_per_boot: Write `<stem>-<boot stamp><suffix>` beside it
+                instead, so one file is one boot. Off by default so a direct
+                construction writes exactly where it was told; `PrometheusApp`
+                passes `logging.rotate_per_boot`, which is on.
+            boot_time: Unix timestamp naming this boot; now when omitted.
+        """
+        self._base_path = Path(log_path)
+        self._rotate_per_boot = bool(rotate_per_boot)
+        self._log_path = (
+            boot_log_path(self._base_path, boot_time)
+            if self._rotate_per_boot else self._base_path
+        )
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._rotate_per_boot:
+            # Claim the name now: it settles the same-second race, and it means
+            # the file an operator (and the watchdog's heartbeat) is looking for
+            # exists from boot rather than from the first event.
+            self._log_path.touch(exist_ok=True)
         self._file = None
+
+    @property
+    def path(self) -> Path:
+        """The file this process is actually writing."""
+        return self._log_path
+
+    @property
+    def base_path(self) -> Path:
+        """The configured path rotation was derived from."""
+        return self._base_path
+
+    @property
+    def rotate_per_boot(self) -> bool:
+        """Whether this logger derived its own per-boot file."""
+        return self._rotate_per_boot
+
+    async def log_opened(self, entity_id: str = "default") -> None:
+        """Record, in the log itself, that a process started writing it.
+
+        The first line of every boot's file. It carries the provenance of the
+        file's own naming (`per_boot_rotation` / `single_file`), so a log says
+        how it came to exist — and, in a *non*-rotated log where several boots
+        append to one file, how many boots are actually in there. That was
+        exactly the thing the operator's `run-003` could not be asked.
+        """
+        await self.log(
+            event_type="log.opened",
+            data={
+                "reason": (
+                    "per_boot_rotation" if self._rotate_per_boot else "single_file"
+                ),
+                "path": str(self._log_path),
+                "base_path": str(self._base_path),
+                "rotate_per_boot": self._rotate_per_boot,
+                "pid": os.getpid(),
+            },
+            trigger="boot",
+            entity_id=entity_id,
+        )
 
     def _ensure_file(self) -> None:
         """Ensure the log file is open for writing."""

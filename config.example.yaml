@@ -167,6 +167,17 @@ memory:
   consolidation_interval: 300.0         # Seconds between consolidation runs
   forgetting_curve_rate: 0.01           # Memory decay rate
   importance_threshold: 0.3             # Minimum importance to retain
+  onnx_intra_op_threads: 1              # Threads per onnxruntime session for
+                                        # ChromaDB's embedding model. Left at
+                                        # onnxruntime's default (0), ORT pins
+                                        # each worker thread to a core; in a
+                                        # container whose cpuset it can't
+                                        # honour every pin fails and every
+                                        # failure hits stderr. Setting the
+                                        # count explicitly skips the affinity
+                                        # plan — onnxruntime's own advice.
+                                        # 0 restores the default and the noise
+                                        # (docs/OPERATIONS.md §11).
 
 # ─── Consciousness Loop ─────────────────────────────────────────────────────
 consciousness:
@@ -418,3 +429,14 @@ logging:
   level: "INFO"
   event_log_path: "logs/events.jsonl"
   structured: true
+  rotate_per_boot: true      # Each boot writes its own file beside the path
+                             # above — logs/events-20260803T053300Z.jsonl — so
+                             # one file is one run. Off, every boot appends to
+                             # event_log_path, which is how one archived log
+                             # came to contain an entire night across 8 boots.
+                             # `prometheus analyze` takes several paths, a glob
+                             # or a directory and merges them chronologically
+                             # (its default, logs/events*.jsonl, matches both
+                             # the rotated files and a pre-rotation log). Watch
+                             # the NEWEST match rather than a fixed filename —
+                             # docs/OPERATIONS.md §6 has the watchdog version.
