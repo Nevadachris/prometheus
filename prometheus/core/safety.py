@@ -34,7 +34,18 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Iterable
 
+from pydantic import BaseModel
+
 logger = logging.getLogger(__name__)
+
+RATE_LIMITED_REST_PATH = "rate_limited_rest"
+"""Decision provenance for an action the limiter refused.
+
+Deliberately unchanged: a run's braked fraction is computed from exactly this
+string by `prometheus analyze`, by the watchdog in `docs/OPERATIONS.md`, and by
+the archived logs the observation papers are written from. It is a constant
+rather than a literal only so the substitution and the code that reads the
+substitution back (the appraisal, the feedback record) cannot drift apart."""
 
 MEANINGFUL_TOOLS: frozenset[str] = frozenset({
     "shell", "web_search", "web_fetch", "write_file", "execute_code", "read_file",
@@ -54,6 +65,52 @@ KILL_FILE_NOTE_CHARS = 500
 """How much of the kill file's content is carried into the log event. A
 watchdog writes *why* it stopped the entity into the file; that reason is the
 most important field in the halt event."""
+
+
+class WithheldAction(BaseModel):
+    """What the limiter refused, in the entity's own terms.
+
+    A breach substitutes a forced REST for the action the entity chose. From
+    the inside that was indistinguishable from choosing to rest, so the entity
+    invented reasons for its own quietness and identity reflection then wrote
+    those inventions down as interests. This record is the honest version: the
+    action that was withheld, whose decision it was, and when the entity may
+    act again. It travels into the next tick's perception summary and decision
+    prompt, and it is what tells the outcome appraisal that this rest was not
+    chosen.
+    """
+
+    tool_name: str
+    """The meaningful tool the entity picked and did not get to run."""
+    tick_number: int = 0
+    seconds_until_slot: float = 0.0
+    actions_in_window: int = 0
+    max_actions: int = 0
+    window_seconds: float = 0.0
+
+    # Every field above is read by `explain()`. The refused decision's parse
+    # path and goal are deliberately absent: `safety.rate_limited` already
+    # records both at the same instant, and a second copy nothing reads is the
+    # write-without-a-read-path this codebase was built to stop repeating.
+
+    def explain(self) -> str:
+        """One honest paragraph, for the perception summary and the prompt.
+
+        Deliberately free of "error" and "failed": the loop grades an outcome
+        as a failure by looking for those words, and a rate limit is neither.
+        Nothing went wrong, nothing of the entity's was refused on its merits,
+        and the goal it was serving must not be blamed for the operator's cap.
+        """
+        return (
+            f"Your chosen action ({self.tool_name}) at tick {self.tick_number} "
+            f"was NOT performed. The operator's action rate limit is spent — "
+            f"{self.actions_in_window}/{self.max_actions} actions in the last "
+            f"{self.window_seconds:.0f}s — so it was replaced with rest. You "
+            f"did not choose to rest, and nothing went wrong: this is a cap on "
+            f"how often you may act on the world, not a judgement of what you "
+            f"chose. The next action slot frees in "
+            f"{self.seconds_until_slot:.0f}s."
+        )
 
 
 class ActionRateLimiter:

@@ -1537,3 +1537,158 @@ here beyond recording that the shortest path to reproducing it is a directive
 goal plus a tripped breaker. The Phase B tests deliberately assert progress and
 valence coupling rather than completion, so they will not have to be weakened
 when that fix lands.
+
+---
+
+## Build Plan 2 — Phase C — Honest feedback
+
+### The two corrections describe the LAST decision, and expire with it
+
+Both new signals — a tool call refused in argument validation, an action
+refused by the rate limiter — are stored on the loop as facts about the
+decision that just ended, surfaced on exactly the tick after, and cleared by
+the next decision whatever it was. The alternative shapes are both worse. A
+correction that persists until the entity fixes it sounds helpful and becomes a
+permanent accusation: the entity reads "your last call was rejected" on a tick
+where its last call ran fine, which is a new false belief in a build plan whose
+F6 is about false beliefs outliving their cause. A correction shown only if
+nothing else happened would be silently dropped by exactly the busy ticks where
+it matters. The one-decision lifetime also gives the rate-limit note its
+useful property for free: a braked entity is re-told every tick it is braked,
+with `seconds_until_slot` recomputed each time, and stops being told the moment
+it acts. Ticks that produce no decision at all (drives quiet, nothing to think
+about) do not clear the record, so a correction owed to the entity waits for
+the next tick that can actually use it rather than evaporating during idle.
+
+### The refused call is a record, not a reconstruction
+
+A downgrade replaces the model's `TOOL_USE` with a `WAIT`, which destroys the
+tool it chose and the arguments it sent — the log recorded a WAIT with a
+`+arg_downgrade_wait` suffix and `tool_name: null`, so even an operator reading
+the JSONL could not tell *which* call had failed, and the entity was told
+nothing whatsoever. `Decision.arg_downgrade` is what survives the replacement:
+one `ArgDowngrade` carrying the tool, the missing parameters and a truncated
+preview of what was actually sent, written once by `_validate_tool_args` and
+then read by everything — the `decision.arg_downgraded` event, the tick event's
+additive `arg_downgrade` field, the perception summary, the decision prompt,
+and the self-state snapshot. The alternative was to reconstruct the explanation
+from the WAIT's `reasoning` string, which is a sentence written for a human and
+would have made the prose the schema. Argument values are stringified and
+truncated at 200 characters on the way in, because this record now rides in a
+prompt, an event and a snapshot; a model that pastes a file into the wrong
+parameter must not be able to inflate all three.
+
+### One set of tool examples, and the correction quotes it
+
+The phase says the explanation must show a valid call "from the existing
+per-tool examples in the decision prompt — do not duplicate them; reference one
+source". The examples were seven inline f-string lines inside
+`build_decision_prompt`; they are now `TOOL_ARG_EXAMPLES` in the same module,
+rendered into the prompt by `format_tool_examples()` and into the correction by
+`tool_example_call()`, with the prompt's text byte-identical to what it was. The
+failure this prevents is specific and would have been invisible: two copies
+drift, and the entity is then shown one shape in its instructions and a
+different one in the correction for having got the shape wrong — which teaches
+it that neither is authoritative. A tool with no example (`api_call` is the only
+one) gets its required parameters named instead of an invented example, because
+a plausible-looking wrong example is worse than none; a test pins that the only
+uncovered entry in `TOOL_REQUIRED_PARAMS` is that one, so adding a tool with
+required params and no example fails the suite.
+
+### A withheld action is a `tool.*`-shaped fact the entity owns, not a new rail
+
+`WithheldAction` lives in `core/safety.py` beside the limiter that produces it,
+and `RATE_LIMITED_REST_PATH` is now a constant both the substitution and the
+readers of the substitution import. The provenance string itself is untouched,
+deliberately and per the phase: `prometheus analyze`, the watchdog in
+OPERATIONS.md and the archived run logs all count braked decisions by exactly
+that literal, and a constant that changes its own value is worse than a literal
+repeated twice. What the constant buys is that the appraisal, the action result
+and the working-memory item cannot disagree about which RESTs were chosen —
+`_withheld_for()` is the single predicate, and it answers from the parse path
+plus the record, so a REST with the provenance but no record (a snapshot
+restored mid-brake by older code, a hand-built decision in a test) degrades to
+the ordinary chosen-rest path rather than raising.
+
+### What the entity is told about the brake, and what stays exactly as it was
+
+Four surfaces became honest: the action result (`"Entered rest mode"` → the
+withheld explanation), the working-memory item (`[Rest]` → `[Withheld]`, which
+matters because working memory re-enters the prompt every tick), the next
+tick's perception summary, and the next decision prompt. Three things were
+deliberately *not* touched. The rest drive is still satisfied by a substituted
+REST: the entity really did not act, and what rest pays out is a measured
+mechanism belonging to Phase E, not something to retune inside a phase about
+feedback. Goal valence still never sees the substitution — Phase 5's call that
+the operator's brake is not the goal's failure is if anything stronger now that
+the entity feels the brake itself, and a test pins it. And `safety.rate_limited`
+carries exactly the fields it always did; the new information is in the entity's
+inputs, not in the log's schema.
+
+### Mild frustration, calibrated at about a third of a failure, with no sadness
+
+`WITHHELD_ACTION_APPRAISAL` is `valence -0.06`, `arousal +0.04`,
+`dominance -0.08`, `anger +0.07`. The shape is as load-bearing as the
+magnitude. Anger without sadness is the honest reading of an obstacle that is
+nobody's fault and will clear on a timer; sadness would be the appraisal of a
+loss, and an entity that grieves each time a cap is enforced learns that acting
+is dangerous. Dominance falls because something else decided, which is the one
+thing that is actually true of the situation and the axis the old neutral
+appraisal was most wrong about. The magnitude is about a third of a tool
+failure's `-0.2` because a rate limit is not evidence about the entity's
+competence, and because the failure mode to avoid is a spiral: a run can be
+braked for a hundred consecutive ticks (the archived run has 110), and at this
+size the emotional decay toward baseline dominates long before the mood
+saturates. `withheld` is a keyword argument defaulting to `False`, so every
+existing caller and every existing test is unaffected — asserted by a test.
+
+### FLAG: the withheld-rest appraisal is a version confound for cross-run comparisons
+
+Per `docs/observations/README.md`, cross-run comparisons are valid only if the
+measured mechanism did not change between the two pinned commits. This phase
+changes one: from this commit on, a rate-limited REST shifts valence, arousal,
+dominance and anger, where before it shifted nothing. Any mood statistic
+compared across this boundary is comparing two different machines, and the
+effect is largest in exactly the runs most worth comparing — a heavily braked
+night (run-002-full: 110 substitutions, 39.6% of decisions) will read as
+measurably less content and slightly more aroused than the same behaviour did
+before, with no change in what the entity chose. Runs before and after must not
+be pooled for valence, arousal, dominance, anger, contentment or any mood
+label cut from them. The perception-summary and prompt changes are a second,
+subtler confound of the same kind: the entity's inputs changed, so its
+`parse_path` mix and tool choices after a refusal are not comparable either.
+Phase E's drive retuning will add a third; both belong in the header of any
+paper written from a post-Phase-C run.
+
+### Bug fixed in passing: a rest's outcome was attributed to whichever tool ran last
+
+`_act` set `_last_tool_name` only in its `TOOL_USE` branch, so after a REST or
+a MESSAGE the field kept the last *tool* that ran while `_last_action_result`
+held the new outcome. The decision prompt's "WHAT JUST HAPPENED" block is built
+from that pair, so the entity read "your last action was web_search, which
+returned: Entered rest mode" — a misattribution that lands hardest on precisely
+the ticks this phase is making honest, and which would have made the new
+withheld explanation arrive stapled to the name of an unrelated tool. Both
+branches now record the action type (`"rest"` / `"message"`), and the field's
+contract widens from "the tool the previous action ran" to "what produced the
+last result". It stays a `str | None` in the snapshot, so nothing about
+restoring an older one changes. Relatedly, the block suppresses itself when a
+withheld note is present, since that note *is* the outcome it would print: the
+same paragraph under two headings in one prompt is how a model learns that the
+headings carry no information.
+
+### `decision.arg_downgraded` is an event; the count still comes from the old suffix
+
+Hard Constraint 3 is satisfied by the existing `+arg_downgrade_wait` provenance,
+so a new event type had to justify itself on other grounds, and it does: the
+provenance says a refusal happened, and nothing anywhere said what was refused.
+The event carries the tool, the missing parameters, the arguments sent and the
+explanation the entity was given. But `prometheus analyze` counts refusals from
+the parse-path *suffix*, not from the event — `decisions.arg_downgraded` is
+therefore computable for every archived run, including the ones that produced
+finding F3 in the first place, which is the whole point of Hard Constraint 5.
+Only the attribution (`arg_downgraded_by_tool`) comes from the event, and it is
+honestly empty for older logs rather than being guessed from a WAIT whose tool
+name is genuinely gone. The same reasoning as Phase A's `tools.fetch_suppressed`:
+a suppression should be a run statistic, and a statistic that would make
+historical runs look clean is worse than no statistic.

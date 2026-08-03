@@ -5,6 +5,40 @@ from typing import Any
 from prometheus.llm.base import Message, MessageRole
 
 
+TOOL_ARG_EXAMPLES: dict[str, str] = {
+    "web_search": '{"query": "your search query"}',
+    "write_file": '{"path": "folder/filename.md", "content": "file contents"}',
+    "read_file": '{"path": "folder/filename.txt"}',
+    "execute_code": '{"code": "print(\'hello\')"}',
+    "journal": '{"entry": "your journal text", "title": "optional title"}',
+    "web_fetch": '{"url": "https://example.com/article"}',
+    "shell": '{"command": "echo hello"}',
+}
+"""One valid `tool_args` object per tool — the single source of truth.
+
+Two readers: the decision prompt's "you MUST provide ALL required parameters"
+block (via `format_tool_examples`), and the arg-downgrade explanation the
+entity is handed after a call was rejected for missing parameters (via
+`tool_example_call`, called from `decision.ArgDowngrade.explain`). They must
+not drift: an entity told "here is how to call execute_code" in one place and
+shown a different shape in the other learns nothing from either. A tool with
+no entry here simply gets no example — its required parameters are named
+instead, which is the part that actually has to be right."""
+
+
+def tool_example_call(tool_name: str) -> str | None:
+    """One `tool: {args}` example line for a tool, or None if we have none."""
+    example = TOOL_ARG_EXAMPLES.get(tool_name)
+    return f"{tool_name}: {example}" if example else None
+
+
+def format_tool_examples() -> str:
+    """The decision prompt's bulleted list of valid calls, one per tool."""
+    return "\n".join(
+        f"- {tool_example_call(name)}" for name in TOOL_ARG_EXAMPLES
+    )
+
+
 class CognitiveContext(dict):
     """Container for cognitive state data passed to the prompt builder.
 
@@ -21,11 +55,20 @@ class CognitiveContext(dict):
         knowledge: dict | None — semantic-memory facts relevant to the active
             goal ({"concepts": [...], "facts": [...]}), written by the
             background mind's consolidation pass
-        last_tool_name: str | None — the tool the previous action ran
+        last_tool_name: str | None — the tool the previous action ran, or the
+            action type ("rest" / "message") when it ran no tool
         last_action_result: str | None — what that action returned. Together
             with `last_tool_name` this builds the decision prompt's "WHAT JUST
             HAPPENED" block; both must be present or the block is omitted,
             which is what makes it absent on the first tick of a cold boot.
+        arg_downgrade_note: str | None — why the previous decision's tool call
+            was rejected before it ran (`decision.ArgDowngrade.explain`). Set
+            only for the tick after a downgrade, so the entity is told once and
+            the prompt is otherwise unchanged.
+        withheld_action_note: str | None — that the previous tick's chosen
+            action was refused by the operator's rate limit rather than being
+            a rest the entity chose (`safety.WithheldAction.explain`). Same
+            one-tick lifetime.
     """
 
     pass
@@ -130,6 +173,7 @@ class PromptBuilder:
         user_content = (
             f"Your current thought:\n{thought}\n\n"
             f"{self._build_last_action_block(context)}"
+            f"{self._build_correction_block(context)}"
             f"{active_drives}\n\n"
             f"Available actions:\n{tools_description}\n\n"
             f"Based on your current thought, drives, and emotional state, "
@@ -141,13 +185,7 @@ class PromptBuilder:
             f'"reasoning": "brief explanation"}}\n\n'
             f"IMPORTANT: If action_type is 'tool_use', you MUST provide tool_name AND tool_args "
             f"with ALL required parameters filled in. For example:\n"
-            f'- web_search: {{"query": "your search query"}}\n'
-            f'- write_file: {{"path": "folder/filename.md", "content": "file contents"}}\n'
-            f'- read_file: {{"path": "folder/filename.txt"}}\n'
-            f'- execute_code: {{"code": "print(\'hello\')"}}\n'
-            f'- journal: {{"entry": "your journal text", "title": "optional title"}}\n'
-            f'- web_fetch: {{"url": "https://example.com/article"}}\n'
-            f'- shell: {{"command": "echo hello"}}\n\n'
+            f"{format_tool_examples()}\n\n"
             f"SEARCH TIPS: When using web_search, generate a SHORT query (2-6 words).\n"
             f"Do NOT use academic or abstract phrasing. Search like a human:\n"
             f'  BAD: "emergent consciousness digital beings artificial intelligence phenomenology"\n'
@@ -176,12 +214,58 @@ class PromptBuilder:
         result = context.get("last_action_result")
         if not tool or not result:
             return ""
+        # A withheld action's outcome IS the withheld note, and the correction
+        # block below states it with the framing that matters ("you did not
+        # choose this"). Printing both would put the same paragraph in the
+        # prompt twice, under two headings, which is how a prompt teaches a
+        # model that its instructions are noise.
+        if context.get("withheld_action_note"):
+            return ""
         return (
             f"WHAT JUST HAPPENED — your last action was {tool}, which returned:\n"
             f"{str(result)[:1200]}\n\n"
             f"React to this. Do NOT repeat the same action with the same arguments.\n"
             f"If it returned URLs, fetch one. If it failed, try something different.\n\n"
         )
+
+    @staticmethod
+    def _build_correction_block(context: dict) -> str:
+        """Tell the entity why its previous choice produced nothing.
+
+        Two things used to happen silently. A tool call whose arguments failed
+        validation became a WAIT, and the entity saw a tick in which it had
+        chosen to act and nothing happened — with no way to learn that the
+        arguments were the problem. And an action refused by the operator's
+        rate limit was substituted with a REST, which read back as a rest it
+        had chosen. Both are stated here, in the prompt where the next choice
+        is actually made; the notes themselves are written by the records that
+        caused them, so this block never invents an explanation of its own.
+        """
+        parts: list[str] = []
+
+        downgrade = context.get("arg_downgrade_note")
+        if downgrade:
+            parts.append(
+                "YOUR LAST TOOL CALL WAS REJECTED BEFORE IT RAN:\n"
+                f"{downgrade}\n"
+                "Nothing happened, and it was not a choice to wait. Either "
+                "retry that tool with every required parameter filled in, or "
+                "choose a different action."
+            )
+
+        withheld = context.get("withheld_action_note")
+        if withheld:
+            parts.append(
+                "YOUR LAST ACTION WAS WITHHELD:\n"
+                f"{withheld}\n"
+                "You did not choose to rest — the limit is the operator's, not "
+                "a property of you. Thinking, remembering, journalling and "
+                "replying are never limited."
+            )
+
+        if not parts:
+            return ""
+        return "\n\n".join(parts) + "\n\n"
 
     def build_chat_response_prompt(
         self,

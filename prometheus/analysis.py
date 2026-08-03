@@ -44,6 +44,13 @@ from pydantic import BaseModel, Field
 # project's headline KPI is the fraction of decisions carrying it.
 FORCED_PARSE_PATH = "circuit_breaker_forced"
 
+# Appended to a decision's provenance when the entity chose a tool and the call
+# was refused for unusable arguments. A suffix rather than a value, so it
+# composes with whichever tier produced the choice (`structured`,
+# `fallback_freeform`); matching it counts these decisions in logs written long
+# before anything explained the refusal to the entity.
+ARG_DOWNGRADE_SUFFIX = "+arg_downgrade_wait"
+
 # Provenance values that are hardcoded pathways rather than model choices.
 # `docs/observations/README.md` calls a finding routed through any of these
 # mechanism-verified rather than behavioral.
@@ -106,6 +113,15 @@ class DecisionStats(BaseModel):
     """Decisions produced by a hardcoded pathway rather than the model's choice
     — the denominator behind the observations taxonomy's behavioral claims."""
     rate_limited: int = 0
+    arg_downgraded: int = 0
+    """Decisions where the entity chose a tool and the call was refused for
+    unusable arguments, becoming a WAIT. Counted from the `+arg_downgrade_wait`
+    suffix the provenance has always carried, so runs recorded before the
+    entity was told *why* are measured by the same number."""
+    arg_downgraded_by_tool: dict[str, int] = Field(default_factory=dict)
+    """Which tool each refusal was for — from the `decision.arg_downgraded`
+    events this build plan added. Empty for older logs, where the substituted
+    WAIT was all that was recorded and the chosen tool is genuinely unknown."""
     ticks_without_decision: int = 0
 
 
@@ -458,6 +474,8 @@ class _Accumulator:
             self._consume_goal_event(event_type, event, data)
         elif event_type.startswith("directive."):
             self._consume_directive_event(event_type, data)
+        elif event_type.startswith("decision."):
+            self._consume_decision_event(event_type, data)
         elif event_type.startswith("background."):
             self._consume_background_event(event_type, data)
         elif event_type.startswith("identity."):
@@ -534,6 +552,8 @@ class _Accumulator:
             self.decisions.mechanism_decisions += 1
         if path == "rate_limited_rest":
             self.decisions.rate_limited += 1
+        if path.endswith(ARG_DOWNGRADE_SUFFIX):
+            self.decisions.arg_downgraded += 1
 
         action_type = data.get("action") or (decision or {}).get("action_type")
         if action_type:
@@ -662,6 +682,23 @@ class _Accumulator:
                 self.directives.duplicates_suppressed += 1
         elif subtype == "declined":
             self.directives.declined += 1
+
+    def _consume_decision_event(
+        self, event_type: str, data: dict[str, Any],
+    ) -> None:
+        """Count what a decision was refused for, per tool.
+
+        The count itself comes from the tick's `parse_path` suffix, which every
+        run has always written; this only adds the attribution, which the
+        substituted WAIT destroys. Counting refusals here instead would make
+        pre-existing runs look like they had none.
+        """
+        if event_type.split(".", 1)[1] != "arg_downgraded":
+            return
+        tool = str(data.get("tool_name") or "unknown")
+        self.decisions.arg_downgraded_by_tool[tool] = (
+            self.decisions.arg_downgraded_by_tool.get(tool, 0) + 1
+        )
 
     def _consume_background_event(self, event_type: str, data: dict[str, Any]) -> None:
         subtype = event_type.split(".", 1)[1]
@@ -1058,6 +1095,16 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
     )
     if decisions.rate_limited:
         lines.append(f"rate-limited rests   {decisions.rate_limited}")
+    if decisions.arg_downgraded:
+        lines.append(
+            f"arg-downgraded       {decisions.arg_downgraded}  "
+            f"(chose a tool, the call was refused for unusable args)"
+        )
+        lines.extend(
+            _counter_lines(
+                "  downgraded by tool", decisions.arg_downgraded_by_tool,
+            )
+        )
     lines.append(f"ticks with no decision {decisions.ticks_without_decision}")
     lines.extend(_counter_lines("by parse_path", decisions.by_parse_path, decisions.total))
     lines.extend(_counter_lines("by action", decisions.by_action_type, decisions.total))

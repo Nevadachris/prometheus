@@ -209,7 +209,7 @@ spawns nothing.
 - `tests/test_directives.py` (81 tests, incl. the done-when integration test and
   a directive goal driven to a real tool execution); suite is 1007 green.
 
-### Phase C — Honest feedback (F3, F4) [STATUS: NOT STARTED]
+### Phase C — Honest feedback (F3, F4) [STATUS: COMPLETE]
 
 1. An arg-downgraded decision surfaces WHY in the next tick's
    perception/prompt: which tool, which args failed validation, and a
@@ -229,6 +229,28 @@ tick's prompt and is absent when nothing downgraded; (b) after a
 rate-limited substitution the perception summary names the rate limit;
 (c) appraisal produces a different valence shift for withheld-vs-chosen
 rest.
+
+**State delta:**
+- `Decision.arg_downgrade` (`core/decision.py`) is the `ArgDowngrade` that
+  survives the substituted WAIT — tool, missing params, truncated args — with
+  `explain()` quoting `prompt_builder.TOOL_ARG_EXAMPLES`, now the single source
+  the decision prompt also renders from. New event `decision.arg_downgraded`;
+  `prometheus analyze` counts `decisions.arg_downgraded` from the unchanged
+  `+arg_downgrade_wait` suffix, so archived runs measure too.
+- `core/safety.WithheldAction` + `RATE_LIMITED_REST_PATH`: a braked tick's
+  action result, working-memory item, perception summary and decision prompt
+  now name the withheld tool and when the next slot frees, instead of
+  "Entered rest mode". `parse_path` and `safety.rate_limited` are untouched.
+- Both records surface for exactly one decision, ride in `LoopSnapshot`
+  (optional; Phase-1..B snapshots unchanged), and reach the prompt via new
+  `arg_downgrade_note` / `withheld_action_note` context keys.
+- `appraise_action_outcome(..., withheld=True)` returns
+  `WITHHELD_ACTION_APPRAISAL` (valence −0.06, dominance −0.08, anger +0.07, no
+  sadness) — **a measured-mechanism change and a cross-run version confound,
+  flagged in DECISIONS.md**. Fixed in passing: `_last_tool_name` attributed a
+  rest's or a message's outcome to whichever tool ran last.
+- `tests/test_honest_feedback.py` (43 tests, incl. all three done-when
+  criteria end to end); suite is 1050 green.
 
 ### Phase D — Doing vs. describing (F2) [STATUS: NOT STARTED]
 

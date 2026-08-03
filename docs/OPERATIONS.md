@@ -296,6 +296,18 @@ actions — nothing routes around the brake.
   budget that resets on restart is not a budget, and "something is restarting
   the process" is precisely the runaway case.
 
+**The entity is told when it is braked.** A substituted REST used to be
+indistinguishable, from the inside, from a rest the entity chose — so it wrote
+explanations for its own quietness into chat, and identity reflection then
+recorded those explanations as interests. The action result, the working-memory
+item, the next tick's perception summary and the next decision prompt now all
+say plainly that a named action was withheld by the operator's rate limit and
+when the next slot frees, and the outcome appraisal registers mild frustration
+rather than the contentment of a chosen rest. Nothing about the mechanism
+changed: same cap, same `parse_path`, same `safety.rate_limited` payload. What
+you will see in a braked run's log is `result` text that names the withheld
+tool instead of `"Entered rest mode"`.
+
 ### Kill file — the manual brake
 
 ```bash

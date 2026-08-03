@@ -333,11 +333,30 @@ def appraise_drives(drives: dict[str, float]) -> EmotionalAppraisal:
     )
 
 
+WITHHELD_ACTION_APPRAISAL = EmotionalAppraisal(
+    valence_shift=-0.06,
+    arousal_shift=0.04,
+    dominance_shift=-0.08,
+    anger_trigger=0.07,
+)
+"""What it feels like to be braked: mild frustration, slightly lowered agency.
+
+A rest the entity chose and a rest imposed on it are the same event mechanically
+and different events experientially, and the architecture used to appraise them
+identically — which is how 110 refused actions read back as spontaneous
+quietness. Calibration is deliberately about a third of a tool failure's
+(-0.2 valence) and it carries no sadness: being rate limited is an obstacle,
+not a loss, and it is emphatically not the entity's failure. Dominance falls
+because something else decided; nothing here decays to a spiral, because the
+brake clears and the emotion decays toward baseline like every other."""
+
+
 def appraise_action_outcome(
     action_type: str,
     tool_name: str | None,
     success: bool,
     result_text: str = "",
+    withheld: bool = False,
 ) -> EmotionalAppraisal:
     """Generate emotional appraisal from an action outcome.
 
@@ -346,10 +365,17 @@ def appraise_action_outcome(
         tool_name: Name of the tool used (if any).
         success: Whether the action succeeded.
         result_text: The result text.
+        withheld: The entity did not choose this action — a safety rail
+            substituted it for the one it chose. Only meaningful for the REST
+            the action rate limiter forces; the appraisal then reports mild
+            frustration instead of the neutrality a chosen rest gets.
 
     Returns:
         EmotionalAppraisal reflecting the outcome.
     """
+    if withheld:
+        return WITHHELD_ACTION_APPRAISAL.model_copy()
+
     if action_type != "tool_use":
         # Messages are handled via social appraisal
         return EmotionalAppraisal()

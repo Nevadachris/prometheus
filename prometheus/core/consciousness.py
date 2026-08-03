@@ -33,8 +33,19 @@ from prometheus.core.directives import DirectiveAssessment, DirectiveDetector
 from prometheus.core.goals import Goal, GoalSystem
 from prometheus.core.identity import Identity
 from prometheus.core.thought import ThoughtGenerator, Thought
-from prometheus.core.decision import DecisionEngine, Decision, ActionType
-from prometheus.core.safety import MEANINGFUL_TOOLS, ActionRateLimiter, KillFile
+from prometheus.core.decision import (
+    ArgDowngrade,
+    DecisionEngine,
+    Decision,
+    ActionType,
+)
+from prometheus.core.safety import (
+    MEANINGFUL_TOOLS,
+    RATE_LIMITED_REST_PATH,
+    ActionRateLimiter,
+    KillFile,
+    WithheldAction,
+)
 from prometheus.core.self_state import (
     RISKY_TOOLS,
     ConversationTurn,
@@ -235,6 +246,13 @@ class ConsciousnessLoop:
         self._last_action_result: str | None = None
         self._last_tool_success: bool | None = None
         self._last_tool_name: str | None = None
+        # Honest feedback about the PREVIOUS decision. Both describe something
+        # that happened to a choice the entity made — a tool call refused in
+        # validation, an action refused by the rate limiter — and both are
+        # cleared by the next decision, so the entity is told once, while the
+        # correction is still actionable, and never told about a stale one.
+        self._last_arg_downgrade: ArgDowngrade | None = None
+        self._last_withheld_action: WithheldAction | None = None
 
         # Message queue (from external chat)
         self._message_queue: asyncio.Queue[dict[str, str]] = asyncio.Queue()
@@ -741,17 +759,34 @@ class ConsciousnessLoop:
         The substituted decision carries `parse_path="rate_limited_rest"`, so
         a braked run is countable from the JSONL log exactly like a
         circuit-breaker-forced one.
+
+        What is new is that the substitution is no longer silent to the entity
+        itself: a `WithheldAction` is recorded here, and the next tick's
+        perception summary and decision prompt say plainly that an action was
+        refused and when the next slot frees. Every path through this method
+        either sets that record or clears it, because it describes the last
+        decision — a stale "you were braked" is its own kind of lie.
         """
         if (decision.action_type != ActionType.TOOL_USE
                 or decision.tool_name not in MEANINGFUL_TOOLS):
+            self._last_withheld_action = None
             return decision
 
         limiter = self._rate_limiter
         if not limiter.would_breach():
+            self._last_withheld_action = None
             return decision
 
         breaches = limiter.note_breach()
         wait_seconds = limiter.seconds_until_slot()
+        self._last_withheld_action = WithheldAction(
+            tool_name=decision.tool_name,
+            tick_number=self._tick_number,
+            seconds_until_slot=wait_seconds,
+            actions_in_window=limiter.count(),
+            max_actions=limiter.max_actions,
+            window_seconds=limiter.window_seconds,
+        )
         logger.warning(
             "[safety] rate_limit BREACH actions=%d/%d window=%.0fs "
             "suppressed=%s (parse=%s) next_slot_in=%.0fs breaches=%d — forcing REST",
@@ -791,9 +826,59 @@ class ConsciousnessLoop:
             ),
             drives_addressed=["rest"],
             confidence=1.0,
-            parse_path="rate_limited_rest",
+            parse_path=RATE_LIMITED_REST_PATH,
             goal_id=decision.goal_id,
         )
+
+    async def _record_arg_downgrade(self, decision: Decision) -> None:
+        """Remember (and log) a tool call that was refused in validation.
+
+        The decision engine has always downgraded an unusable tool call to a
+        WAIT and tagged the provenance `+arg_downgrade_wait`. Two things were
+        missing and are added here. The log gains the *content* of the refusal
+        — which tool, which parameters, what the model actually sent — none of
+        which survives in the substituted WAIT. And the entity gains the same
+        information on its next decision, which is the whole point: it chose to
+        act, nothing happened, and until now it had no way to find out why.
+
+        Clearing on a decision that did not downgrade is as important as
+        setting: the correction is for the call the entity just made.
+        """
+        self._last_arg_downgrade = decision.arg_downgrade
+        downgrade = decision.arg_downgrade
+        if downgrade is None:
+            return
+
+        logger.warning(
+            "[arg_downgrade] tick=%d tool=%s missing=%s supplied=%s parse=%s "
+            "— the call never ran; the entity is told next tick",
+            self._tick_number, downgrade.tool_name,
+            ",".join(downgrade.missing_params) or "-",
+            ",".join(sorted(downgrade.supplied_args)) or "-",
+            decision.parse_path or "?",
+        )
+        try:
+            await self._event_logger.log_decision_event(
+                "arg_downgraded",
+                reason="missing_required_params",
+                data={
+                    "tick_number": self._tick_number,
+                    "goal_id": decision.goal_id,
+                    "parse_path": decision.parse_path,
+                    "explanation": downgrade.explain(),
+                    **downgrade.audit_dict(),
+                },
+            )
+            await self._event_bus.emit("decision.arg_downgraded", {
+                "tick_number": self._tick_number,
+                "tool_name": downgrade.tool_name,
+                "missing_params": list(downgrade.missing_params),
+                "parse_path": decision.parse_path,
+            })
+        except Exception:
+            logger.exception(
+                "[arg_downgrade] failed to emit decision.arg_downgraded event",
+            )
 
     async def _log_fresh_start(
         self, reason: str, data: dict[str, Any] | None = None,
@@ -823,6 +908,8 @@ class ConsciousnessLoop:
             pending_tool_intent=self._pending_tool_intent,
             last_action_result=self._last_action_result,
             last_tool_name=self._last_tool_name,
+            last_arg_downgrade=self._last_arg_downgrade,
+            last_withheld_action=self._last_withheld_action,
             current_thought=thought,
             used_actions=sorted(self._used_actions),
             tools_used_this_session=sorted(self._tools_used_this_session),
@@ -843,6 +930,8 @@ class ConsciousnessLoop:
         self._pending_tool_intent = loop.pending_tool_intent
         self._last_action_result = loop.last_action_result
         self._last_tool_name = loop.last_tool_name
+        self._last_arg_downgrade = loop.last_arg_downgrade
+        self._last_withheld_action = loop.last_withheld_action
         self._used_actions = set(loop.used_actions)
         self._tools_used_this_session = set(loop.tools_used_this_session)
         self._failed_commands = [tuple(cmd) for cmd in loop.failed_commands]
@@ -976,6 +1065,11 @@ class ConsciousnessLoop:
             # goal is selectable) — this is the log's goal provenance.
             decision.goal_id = self._goals.active_goal_id
             self._last_decision = decision
+            # A chosen tool call that died in argument validation is the other
+            # half of the honest-feedback pair. Recorded (or cleared) here for
+            # the same reason the withheld action is: it describes THIS
+            # decision, and the entity reads it on the next one.
+            await self._record_arg_downgrade(decision)
 
         # 7. ACT
         action_result = None
@@ -1109,6 +1203,23 @@ class ConsciousnessLoop:
         if active:
             drive_summary = ", ".join(f"{d.name}={d.value:.2f}" for d in active[:3])
             parts.append(f"Active drives: {drive_summary}")
+
+        # Honest feedback about the previous decision, before the older
+        # failure memory: these are about the tick that just ended, and both
+        # describe something the entity chose that did not happen. A rejected
+        # call used to look like a tick it spent waiting, and a withheld action
+        # used to look like a rest it chose — from the inside, indistinguishable
+        # from having decided nothing at all.
+        if self._last_arg_downgrade is not None:
+            parts.append(
+                "YOUR LAST TOOL CALL WAS REJECTED BEFORE IT RAN:\n"
+                + self._last_arg_downgrade.explain()
+            )
+        if self._last_withheld_action is not None:
+            parts.append(
+                "AN ACTION OF YOURS WAS WITHHELD BY THE OPERATOR'S RATE LIMIT:\n"
+                + self._last_withheld_action.explain()
+            )
 
         # Inject recent failures as perception context
         if self._failed_commands:
@@ -1662,6 +1773,13 @@ class ConsciousnessLoop:
             await self._event_bus.emit("consciousness.message", {
                 "content": decision.message,
             })
+            # Attribute the outcome to what actually produced it. Previously
+            # only the TOOL_USE branch touched this, so a message or a rest
+            # kept whatever tool ran last and the "WHAT JUST HAPPENED" block
+            # read "your last action was web_search, which returned: Sent
+            # message: ..." — a misattribution that lands hardest on exactly
+            # the rest ticks this phase is making honest.
+            self._last_tool_name = decision.action_type
 
             # Both halves of the conversation live in one transcript: answers
             # to the user and messages the social drive started unprompted.
@@ -1689,6 +1807,22 @@ class ConsciousnessLoop:
         elif decision.action_type == ActionType.REST:
             self._drives.satisfy_action("rest")
             self._consecutive_messages = 0
+            # A rest the limiter imposed is not a rest the entity chose, and
+            # the two used to be the same three words here — which is how a
+            # containment rail became personality by misattribution. The drive
+            # satisfaction is deliberately unchanged: the entity really did not
+            # act, and retuning what rest pays out belongs to Phase E.
+            self._last_tool_name = decision.action_type
+            withheld = self._withheld_for(decision)
+            if withheld is not None:
+                self._working_memory.add(
+                    f"[Withheld] {withheld.tool_name} was refused by the "
+                    f"action rate limit; rested instead",
+                    item_type="event",
+                    importance=0.4,
+                )
+                return withheld.explain()
+
             self._working_memory.add(
                 "[Rest] Entering rest mode",
                 item_type="event",
@@ -1697,6 +1831,17 @@ class ConsciousnessLoop:
             return "Entered rest mode"
 
         return "Waiting"
+
+    def _withheld_for(self, decision: Decision) -> WithheldAction | None:
+        """The rate-limit record behind this decision, if it is a substitution.
+
+        Keyed on the provenance the substitution has always carried, so there
+        is exactly one thing that makes a REST a withheld action rather than a
+        chosen one, and the log and the entity agree about which it was.
+        """
+        if decision.parse_path != RATE_LIMITED_REST_PATH:
+            return None
+        return self._last_withheld_action
 
     # ── Failed-action memory (commands and dead URLs) ─────────────────────
 
@@ -1905,12 +2050,16 @@ class ConsciousnessLoop:
         # Determine success/failure
         is_failure = "error" in result.lower() or "failed" in result.lower()
 
-        # Emotional appraisal of outcome using action-specific appraisal
+        # Emotional appraisal of outcome using action-specific appraisal.
+        # A rest the rate limiter imposed appraises as mild frustration rather
+        # than as the neutral outcome a chosen rest gets: the honest signal for
+        # "I decided to act and was not allowed to" is not contentment.
         outcome_appraisal = appraise_action_outcome(
             action_type=decision.action_type,
             tool_name=decision.tool_name,
             success=not is_failure,
             result_text=result,
+            withheld=self._withheld_for(decision) is not None,
         )
         self._emotions.appraise(outcome_appraisal)
 
@@ -1972,6 +2121,14 @@ class ConsciousnessLoop:
                 "goal_id": decision.goal_id,
                 "parse_path": decision.parse_path,
                 "raw_output": decision.raw_output,
+                # Additive: null on every decision that was not downgraded, so
+                # a reader that does not know the field sees what it always
+                # saw. It is the only record of the tool a downgraded WAIT
+                # originally chose — `tool_name` above is null by then.
+                "arg_downgrade": (
+                    decision.arg_downgrade.audit_dict()
+                    if decision.arg_downgrade is not None else None
+                ),
             }
         await self._event_logger.log_tick(
             tick_number=self._tick_number,
@@ -2204,6 +2361,17 @@ class ConsciousnessLoop:
             knowledge=self._current_knowledge,
             last_tool_name=self._last_tool_name,
             last_action_result=self._last_action_result,
+            # Rendered by the records themselves, so the sentence the entity
+            # reads in its perception summary and the one in its decision
+            # prompt are the same sentence.
+            arg_downgrade_note=(
+                self._last_arg_downgrade.explain()
+                if self._last_arg_downgrade is not None else None
+            ),
+            withheld_action_note=(
+                self._last_withheld_action.explain()
+                if self._last_withheld_action is not None else None
+            ),
         )
 
     def _calculate_tick_rate(self) -> float:
