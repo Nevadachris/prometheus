@@ -183,13 +183,23 @@ finding phrased in labels turns that non-event into a mood shift.
 
 ## Producing the evidence
 
-Run the analysis over the run's own event log:
+Run the analysis over the run's own event log — or logs: each boot writes its
+own `logs/events-<UTC stamp>.jsonl`, and the analyzer merges several files, a
+glob or a directory chronologically into one report.
 
 ```bash
-prometheus analyze logs/events.jsonl            # the run report
-prometheus analyze logs/events.jsonl --json     # machine-readable, for tables
-prometheus analyze logs/events.jsonl --since 2h # a window inside the run
+prometheus analyze                              # the run report (logs/events*.jsonl)
+prometheus analyze --json                       # machine-readable, for tables
+prometheus analyze --since 2h                   # a window inside the run
+prometheus analyze run-003/                     # an archived night, however many boots
 ```
+
+A paper's header must name every log its numbers came from, because a merged
+report is only one run if the files really are one run's boots. The report's
+`LOGS MERGED` section lists them with their ticks and spans, and cadence is
+pooled within boots rather than across the gaps between them — a merged
+`seconds_per_tick` that included downtime would be a tick-rate artifact of
+exactly the kind this document warns about.
 
 It reports, per run: decision counts by `parse_path` and the forced-action
 rate (the evidence a `behavioral` status needs), goal-tagged versus untagged

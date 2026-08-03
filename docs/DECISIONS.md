@@ -2146,3 +2146,169 @@ thought, still logged in `consciousness.tick`, still consolidated if it is
 important enough. Old logs contain no `memory.*` events and report zeros, which
 is honest for counts of things that happened (the Phase-6 rule about reporting
 absent statistics as absent applies to rates, and there are none here).
+
+---
+
+## Build Plan 2 — Phase F — Operational quality of life
+
+### Rotation is on by default in the config and off by default in the constructor
+
+`EventLogger(log_path=...)` still writes exactly where it is told; only
+`PrometheusApp`, which passes `logging.rotate_per_boot` (default true), derives
+`logs/events-<UTC stamp>.jsonl`. The split matters because roughly thirty tests
+and every programmatic caller construct the logger with a path and then read
+that path back, and a constructor that quietly wrote somewhere else would have
+made "where did my events go" a question in library code as well as in
+deployment. The stamp is `%Y%m%dT%H%M%SZ` — UTC, fixed width, no separators —
+so a lexical sort of a directory listing is a chronological sort of the boots,
+which is what makes `logs/events*.jsonl` a usable default for the analyzer and
+`ls` a usable index for an operator. Two boots inside one second (a restart
+loop under `Restart=on-failure`) get `-2`, `-3` … rather than sharing a file:
+sharing is the exact conflation this bullet exists to end, and a file whose
+name is a lie about which run it holds is worse than an ugly suffix. The file
+is created at construction rather than at the first event, which settles that
+race and means the newest-file heartbeat in `docs/OPERATIONS.md` §6 has
+something to `stat` from the moment the process starts.
+
+### The upgrade hazard is that rotation moves the file the watchdog watches
+
+Worth recording because it is the one way this phase can hurt a running
+deployment. The §6 watchdog stats a hardcoded `logs/events.jsonl`; after the
+first rotated boot that file stops existing, the heartbeat check reads "stale",
+and the watchdog writes `data/STOP` — it stops a *healthy* entity. That is the
+safe direction and it announces itself (the reason is in `data/STOP` and in the
+`safety.kill_file` event), which is why the mechanism was not redesigned around
+it: a rail that fails closed and says why is behaving correctly. What the phase
+owes the operator is warning, so the watchdog script now takes the two newest
+matches (two, not one, because a restart inside the window puts the last thirty
+minutes across two files), the hazard is stated in prose beside it, and
+`logging.rotate_per_boot: false` is documented as the way to defer the change
+until the host side is updated. A `logs/events.jsonl` symlink to the current
+boot was the obvious alternative and was rejected: `stat` does not follow
+symlinks without `-L`, so the heartbeat would have silently read the *link's*
+mtime and reported a live entity as dead-or-alive at random — a failure that
+announces nothing, which is strictly worse than one that pulls the brake.
+
+### `log.opened` exists because a file that is not rotated still needs the count
+
+Rotation makes "how many boots are in here" answerable by counting files, and
+for the archived logs that produced this finding it is answerable by nothing at
+all. So each process writes one `log.opened` line at the head of whatever file
+it opens, carrying the provenance of the file's own naming
+(`per_boot_rotation` / `single_file`), the path, the base path and the pid;
+`prometheus analyze` counts them as `continuity.log_opens`. In a rotated
+deployment that equals the number of files and is mildly redundant, which is
+the point — the number is derived two independent ways and they can be
+compared. In a non-rotated one it is the only way to see that eight boots share
+a file. It is deliberately *not* folded into `continuity.boots`, which counts
+`self_state.*` events and answers a different question (did the self survive),
+and old logs report 0 rather than a guess, following the Phase-6 rule that an
+absent count is a count of zero things that happened, not a missing statistic.
+
+### The merge is by timestamp, and a file's own name is not evidence
+
+`analyze_files()` reads each file, sorts every event by its recorded timestamp,
+and only then feeds the accumulator — so logs handed over in any order, or
+shipped off-box out of order, produce the same report, and two logs whose spans
+overlap interleave correctly rather than concatenating. Sorting by argument
+order would have been simpler and is wrong for the case that matters: an
+operator running `prometheus analyze run-003/` gets whatever order the
+directory yields. An event whose timestamp will not parse inherits the previous
+event's time within its file (or the first known one, if it leads the file), so
+it stays with its neighbours instead of migrating to one end of the night; a
+file with *no* usable timestamps sorts after everything that has one, in file
+order, and says so in `warnings` — it cannot be placed in time, and guessing
+would be worse than admitting it. Two logs written concurrently are also a
+warning rather than a silent merge: overlapping spans mean two processes were
+running against one entity, which is a real operator problem the report should
+not smooth over.
+
+### Cadence is pooled inside boots; duration is not
+
+`meta.seconds_per_tick` on a merge divides the sum of each file's *own* span by
+the sum of each file's intervals, instead of dividing the whole night by its
+ticks. The naive reading is not slightly wrong, it is wrong by the size of the
+downtime: three boots of 18s/tick separated by 90-minute gaps read as 640s/tick,
+and `docs/observations/README.md` names tick-rate coupling as one of three
+cross-cutting artifacts every temporal finding must be checked against — a
+merged cadence that includes hours of being switched off would manufacture that
+artifact rather than measure it. `meta.duration_seconds` deliberately keeps its
+old meaning (first event to last, downtime included) and `covered_seconds` is
+added beside it, so the gap between the two *is* the downtime and neither number
+has to be reconstructed. `tools.uses_per_hour` was left on `duration_seconds`
+for the opposite reason: `safety.max_actions_per_hour` bounds actions per
+rolling wall-clock hour, so that is the quantity it must remain comparable to.
+For one file every one of these numbers is exactly what it was before, which is
+Hard Constraint 5 — a test asserts `analyze_file(x)` and `analyze_files([x])`
+return identical reports.
+
+### The CLI takes globs and directories, and expands them itself
+
+`prometheus analyze` now takes `nargs="*"`, defaulting to `logs/events*.jsonl`
+— one pattern that covers both eras, matching the rotated files and a
+pre-rotation `logs/events.jsonl`. Globs are expanded in Python rather than left
+to the shell, because the operator who quotes the pattern (or pastes it into a
+cron line, or runs it from a shell with `noglob`) is the one most likely to
+have a large archive; a directory expands to its `*.jsonl` files, since
+`prometheus analyze logs/` is the obvious thing to type and "no such event log"
+is a bad answer to it. A pattern that matches nothing is a warning on stderr
+rather than a failure, and only an empty *total* is an error: eight good logs
+and one typo should still produce a report, and exiting non-zero would take the
+watchdog down with it. `resolve_log_paths()` lives in `analysis.py` rather than
+in `main.py`, so the watchdog and any future caller resolve "which files" the
+same way they compute the statistics — the Phase-6 rule that the module owns
+the work and the CLI is a wrapper.
+
+### The onnx thread count is set by replacing `SessionOptions`, and that is stated loudly
+
+The phase says to set the thread count "where chromadb's embedding session is
+created if reachable from our code; otherwise document the workaround". The
+diagnosis first, because it decides the fix: the message is
+`pthread_setaffinity_np failed … Specify the number of threads explicitly so
+the affinity is not set`, it is written through onnxruntime's *default* logger
+(so ChromaDB's `log_severity_level = 3` on its own session does not touch it),
+and it is logged at ERROR (so raising the default severity would have to hide
+genuine errors to hide this). With `intra_op_num_threads` set explicitly ORT
+builds no affinity plan at all — verified: the session trace flips to
+`auto_set_affinity: 0` and the per-thread lines stop. So the thread count is
+the fix, and the only question was reachability. ChromaDB builds its
+`SessionOptions` inside a `cached_property` with no hook, which leaves two
+routes. Reimplementing that property in a subclass and passing our own
+embedding function was rejected twice over: it would fossilize twenty-five
+lines of today's ChromaDB internals in this repo — the "two copies drift"
+hazard this file keeps recording — and passing a named embedding function to
+`get_or_create_collection` risks a config conflict against a `data/chroma`
+that an existing deployment created with the default, which would cost the
+entity its episodic memory to silence a log line. What is done instead is to
+replace `onnxruntime.SessionOptions` with a subclass that presets the count in
+`__init__`: ChromaDB's `so = self.ort.SessionOptions()` then returns a
+pre-configured object it goes on to set its own fields on, untouched. It is a
+monkeypatch of somebody else's module, so it is loud rather than clever — a
+config knob (`memory.onnx_intra_op_threads`, 0 to disable), a provenance string
+(`configured` / `already_configured` / `disabled` / `onnxruntime_missing` /
+`unsupported`), one greppable `[onnx]` INFO line, a probe that proves the
+subclass works on this build before installing it, a `restore_onnx_threads()`
+that undoes it, and a failure path that degrades to noisy stderr rather than to
+a broken embedder. It sets a *default*, never an override: a caller assigning
+`intra_op_num_threads` afterwards still wins. And because the seam is upstream's
+to move, `tests/test_operational_qol.py` drives the real
+`ONNXMiniLM_L6_V2.model` through a spied `InferenceSession` and asserts the
+options it receives carry both our thread count and ChromaDB's own severity —
+if a ChromaDB upgrade relocates the construction, that test fails instead of
+the fix quietly ceasing to work. §11 of `docs/OPERATIONS.md` documents the
+container-side workaround anyway (`lxc.cgroup2.cpuset.cpus`, `taskset`), since
+the phase asks for it and an operator on an unpatchable build still needs it.
+
+### What the README table had to change, and one thing it now asserts
+
+Phases A–E had already been recorded in the implementation-status table as they
+landed, so this phase's update is the JSONL-log and analysis rows (one file per
+boot; the analyzer merges a night), a new row for `memory/onnx_threads.py`, the
+"Analysing a run" section rewritten around merging, one more roadmap line, and
+the test counts. What is new is that `tests/test_docs.py` now pins the claims
+rather than only the paths: the rotation claim is asserted against
+`LoggingConfig().rotate_per_boot` so the README cannot describe a default the
+config does not have, the status table is asserted to name one artifact from
+every Build Plan 2 phase, and OPERATIONS.md's watchdog script is asserted not to
+contain the pre-rotation filename while the *prose* around it is asserted to —
+because the hazard has to be explained exactly where the fix is shown.

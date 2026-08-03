@@ -1,10 +1,10 @@
 """Run analysis — turning a JSONL event log into a run's statistics.
 
-Every subsystem in this repo writes structured events (`logs/events.jsonl`);
-this module is the reader that makes them answer questions. It exists for three
-consumers:
+Every subsystem in this repo writes structured events (`logs/events*.jsonl`,
+one file per boot); this module is the reader that makes them answer questions.
+It exists for three consumers:
 
-1. **`prometheus analyze <events.jsonl>`** — the CLI wrapper in
+1. **`prometheus analyze [logs…]`** — the CLI wrapper in
    `prometheus/main.py`, which prints a run report or dumps JSON.
 2. **The observation papers** (`docs/observations/`) — every finding in a
    writeup has to be reproducible from the log it was measured on, and the
@@ -26,11 +26,19 @@ Design rules, in the same spirit as the rest of the codebase:
   `None`, because "no forced actions" and "no decisions" are different facts.
 - **Old logs stay readable.** Runs recorded before a field existed are still
   analyzable — `tool_success` falls back to the `Error:` prefix the loop has
-  always written into a failed tool's result.
+  always written into a failed tool's result. A pre-rotation log that holds a
+  whole night in one file reads exactly as it always did.
+
+Logs rotate per boot, so a night is a set of files rather than one. Every
+entry point here takes *several* — `analyze_files()`, and a CLI that accepts
+paths, globs and directories — and merges them into one chronological stream,
+with a per-file breakdown (`RunMeta.segments`) so the boots inside a merged
+report stay countable instead of averaging into each other.
 """
 
 from __future__ import annotations
 
+import glob as globlib
 import json
 import math
 import re
@@ -77,23 +85,62 @@ _DURATION_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "": 1.0}
 # ── Report models ────────────────────────────────────────────────────────────
 
 
+class LogSegment(BaseModel):
+    """One log file's contribution to a merged analysis.
+
+    With per-boot rotation each file is one boot, so a merged report's segments
+    are its boots: how long each one lived, how many ticks it got through, and
+    where its record is. A single-file analysis has exactly one segment, which
+    is why the field is safe to read unconditionally.
+    """
+
+    path: str
+    events: int = 0
+    unparseable_lines: int = 0
+    started_at: float | None = None
+    ended_at: float | None = None
+    duration_seconds: float | None = None
+    ticks: int = 0
+    first_tick: int | None = None
+    last_tick: int | None = None
+
+
 class RunMeta(BaseModel):
     """When the run happened and how big the log is."""
 
     source: str = ""
+    """Human-readable description of what was analyzed — the path for one file,
+    a count and the first/last name for a merge. `sources` is the exact list."""
+
+    sources: list[str] = Field(default_factory=list)
+    """Every log file that went into this report, in merge order."""
+
+    segments: list[LogSegment] = Field(default_factory=list)
+    """Per-file breakdown — one entry per boot, once logs rotate per boot."""
+
     events_total: int = 0
     events_unparseable: int = 0
     event_types: dict[str, int] = Field(default_factory=dict)
     started_at: float | None = None
     ended_at: float | None = None
     duration_seconds: float | None = None
+    """Wall clock from the first event to the last, across every file merged —
+    so for a multi-boot merge this *includes* the time the entity was down."""
+
+    covered_seconds: float | None = None
+    """Time actually covered by the logs: the sum of each file's own span. The
+    difference from `duration_seconds` is downtime between boots, which is a
+    fact about the night that a single merged span would hide."""
+
     entity_ids: list[str] = Field(default_factory=list)
     ticks: int = 0
     first_tick: int | None = None
     last_tick: int | None = None
     seconds_per_tick: float | None = None
-    """Wall-clock seconds per tick over the whole log. Temporal findings are
-    tick-rate coupled — this is the number that converts ticks to seconds."""
+    """Wall-clock seconds per tick. Temporal findings are tick-rate coupled —
+    this is the number that converts ticks to seconds. Across a merge it is
+    computed *within* segments and pooled, so the gaps between boots are not
+    counted as time the entity spent ticking."""
 
 
 class DecisionStats(BaseModel):
@@ -224,6 +271,12 @@ class ToolStats(BaseModel):
     failures_by_tool: dict[str, int] = Field(default_factory=dict)
     failure_rate_by_tool: dict[str, float] = Field(default_factory=dict)
     uses_per_hour: float | None = None
+    """Tool uses per hour of wall clock, over `meta.duration_seconds` — so
+    across a merge of several boots it includes the time the entity was down.
+    Deliberately: `safety.max_actions_per_hour` bounds actions per rolling
+    wall-clock hour, and this is the number that compares to it. For the rate
+    while it was actually running, divide `total_uses` by `covered_seconds`."""
+
     net_requests: int = 0
     net_requests_by_tool: dict[str, int] = Field(default_factory=dict)
     net_requests_by_host: dict[str, int] = Field(default_factory=dict)
@@ -297,6 +350,13 @@ class ContinuityStats(BaseModel):
     boots: int = 0
     resumed_boots: int = 0
     """Boots that restored a snapshot, as opposed to starting from nothing."""
+
+    log_opens: int = 0
+    """Processes that started writing into these logs (`log.opened` events).
+    With rotation on it equals the number of files; in a *non*-rotated log it
+    is how many boots share the one file — the question the archived run-003
+    could not be asked. Zero for logs written before the event existed, which
+    is honest: it is a count of things that happened, not a rate."""
 
 
 class SafetyStats(BaseModel):
@@ -399,6 +459,91 @@ def iter_events(
                 on_error.append(f"line {number}: not a JSON object")
 
 
+_GLOB_CHARS = "*?["
+
+
+def resolve_log_paths(
+    patterns: Iterable[str | Path],
+    *,
+    missing: list[str] | None = None,
+) -> list[Path]:
+    """Expand paths, globs and directories into the log files to analyze.
+
+    Logs rotate per boot, so "the run" is usually several files. A pattern may
+    be a plain path, a glob (`logs/events-2026*.jsonl` — expanded here, so it
+    works whether or not the shell got to it first), or a directory (expanded
+    to the `*.jsonl` files directly inside it).
+
+    Matches are sorted lexically, which for boot-stamped names is chronological
+    order; the merge sorts by timestamp anyway, so this only fixes tie-breaks
+    and the order of the segment breakdown. Duplicates are dropped, keeping
+    first mention, so passing both a glob and one of its members is harmless.
+
+    Args:
+        patterns: What the caller asked for.
+        missing: Optional list that receives one entry per pattern that matched
+            nothing — reported rather than raised, so eight good logs and one
+            typo still produce a report.
+
+    Returns:
+        Existing log files, de-duplicated, in the order they should be read.
+    """
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+
+    for pattern in patterns:
+        text = str(pattern)
+        candidate = Path(text)
+        if candidate.is_dir():
+            matches = sorted(candidate.glob("*.jsonl"))
+        elif any(char in text for char in _GLOB_CHARS):
+            matches = sorted(Path(p) for p in globlib.glob(text))
+        elif candidate.exists():
+            matches = [candidate]
+        else:
+            matches = []
+
+        matches = [p for p in matches if p.is_file()]
+        if not matches and missing is not None:
+            missing.append(text)
+        for match in matches:
+            key = match.resolve() if match.exists() else match
+            if key in seen:
+                continue
+            seen.add(key)
+            resolved.append(match)
+
+    return resolved
+
+
+def _ordering_keys(stamps: list[float | None]) -> list[float]:
+    """Sort keys for one file's events, filling in unparseable timestamps.
+
+    An event whose timestamp will not parse still has a *place*: the line it
+    was written on. It inherits the previous event's time (or the first known
+    one, if it leads the file) so it stays with its neighbours instead of
+    migrating to one end of a merged night. A file with no usable timestamps
+    at all sorts after everything that has one, in file order — it cannot be
+    placed in time, and guessing where it belongs would be worse than saying
+    so, which `warnings` does.
+    """
+    keys: list[float] = []
+    last: float | None = None
+    for stamp in stamps:
+        if stamp is not None:
+            last = stamp
+        keys.append(last if last is not None else math.inf)
+
+    # Backfill the leading run of unknowns with the first known timestamp.
+    first_known = next((s for s in stamps if s is not None), None)
+    if first_known is not None:
+        for index, stamp in enumerate(stamps):
+            if stamp is not None:
+                break
+            keys[index] = first_known
+    return keys
+
+
 # ── Analysis ─────────────────────────────────────────────────────────────────
 
 
@@ -408,7 +553,7 @@ def analyze_file(
     since: float | None = None,
     series_points: int = 60,
 ) -> RunAnalysis:
-    """Analyze a JSONL event log on disk.
+    """Analyze a single JSONL event log on disk.
 
     Args:
         path: Path to the log.
@@ -420,13 +565,153 @@ def analyze_file(
         The run's statistics. Never raises for log-content reasons; a missing
         file raises `FileNotFoundError`, which is a caller error, not a log one.
     """
+    return analyze_files([path], since=since, series_points=series_points)
+
+
+def analyze_files(
+    paths: Iterable[str | Path],
+    *,
+    since: float | None = None,
+    series_points: int = 60,
+) -> RunAnalysis:
+    """Analyze one or more event logs as a single run.
+
+    Since logs rotate per boot, a night is a set of files. They are merged into
+    one chronological stream — by event timestamp, not by file order, so logs
+    handed over in any order (or shipped off-box out of order) still read
+    correctly — and every statistic is then computed exactly as it is for one
+    file. `meta.segments` keeps the per-file breakdown, so the boots inside the
+    merge stay visible rather than averaging into one long run.
+
+    Args:
+        paths: The log files, in the order they should be read.
+        since: Unix timestamp; older events are ignored.
+        series_points: Maximum points per drive trajectory.
+
+    Returns:
+        The merged run's statistics.
+    """
+    files = [Path(p) for p in paths]
+    label_files = len(files) > 1
     warnings: list[str] = []
-    events = list(iter_events(path, on_error=warnings))
-    analysis = analyze_events(events, since=since, series_points=series_points)
-    analysis.meta.source = str(path)
-    analysis.meta.events_unparseable = len(warnings)
-    analysis.warnings = warnings + analysis.warnings
+    segments: list[LogSegment] = []
+    stream: list[tuple[float, int, int, dict[str, Any]]] = []
+
+    for file_index, path in enumerate(files):
+        file_warnings: list[str] = []
+        events = list(iter_events(path, on_error=file_warnings))
+        stamps = [parse_timestamp(event.get("timestamp")) for event in events]
+        keys = _ordering_keys(stamps)
+        segment = LogSegment(path=str(path), unparseable_lines=len(file_warnings))
+
+        for line_index, event in enumerate(events):
+            stamp = stamps[line_index]
+            if since is not None and (stamp is None or stamp < since):
+                continue
+            stream.append((keys[line_index], file_index, line_index, event))
+            segment.events += 1
+            if stamp is not None:
+                if segment.started_at is None or stamp < segment.started_at:
+                    segment.started_at = stamp
+                if segment.ended_at is None or stamp > segment.ended_at:
+                    segment.ended_at = stamp
+            if event.get("event_type") == "consciousness.tick":
+                segment.ticks += 1
+                data = event.get("data")
+                number = data.get("tick_number") if isinstance(data, dict) else None
+                if isinstance(number, int) and not isinstance(number, bool):
+                    segment.first_tick = (
+                        number if segment.first_tick is None
+                        else min(segment.first_tick, number)
+                    )
+                    segment.last_tick = (
+                        number if segment.last_tick is None
+                        else max(segment.last_tick, number)
+                    )
+
+        if segment.started_at is not None and segment.ended_at is not None:
+            segment.duration_seconds = round(segment.ended_at - segment.started_at, 3)
+        segments.append(segment)
+        warnings.extend(
+            f"{path.name}: {warning}" if label_files else warning
+            for warning in file_warnings
+        )
+
+    stream.sort(key=lambda item: (item[0], item[1], item[2]))
+    analysis = analyze_events(
+        [event for _, _, _, event in stream], series_points=series_points,
+    )
+
+    meta = analysis.meta
+    meta.sources = [str(path) for path in files]
+    meta.segments = segments
+    meta.source = _describe_sources(files)
+    meta.events_unparseable = sum(segment.unparseable_lines for segment in segments)
+    _apply_segment_timing(meta, segments)
+    analysis.warnings = warnings + _merge_warnings(segments) + analysis.warnings
     return analysis
+
+
+def _describe_sources(files: list[Path]) -> str:
+    """One line naming what was analyzed, for the report header and `--json`."""
+    if not files:
+        return ""
+    if len(files) == 1:
+        return str(files[0])
+    return f"{len(files)} logs ({files[0].name} … {files[-1].name})"
+
+
+def _apply_segment_timing(meta: RunMeta, segments: list[LogSegment]) -> None:
+    """Restate cadence and coverage from the per-file spans.
+
+    For one file this changes nothing. Across a merge it stops the gaps between
+    boots from being counted as time the entity spent ticking: `covered_seconds`
+    is what the logs actually witnessed, and `seconds_per_tick` pools the
+    intervals *inside* each boot instead of dividing a whole night by its ticks.
+    """
+    spans = [
+        segment.duration_seconds for segment in segments
+        if segment.duration_seconds is not None
+    ]
+    if spans:
+        meta.covered_seconds = round(sum(spans), 3)
+
+    if len(segments) <= 1:
+        return
+
+    seconds = sum(
+        segment.duration_seconds for segment in segments
+        if segment.duration_seconds and segment.ticks > 1
+    )
+    intervals = sum(
+        segment.ticks - 1 for segment in segments
+        if segment.duration_seconds and segment.ticks > 1
+    )
+    meta.seconds_per_tick = round(seconds / intervals, 3) if intervals else None
+
+
+def _merge_warnings(segments: list[LogSegment]) -> list[str]:
+    """Data-quality facts that only a multi-file merge can notice."""
+    warnings: list[str] = []
+    timed = [
+        segment for segment in segments
+        if segment.started_at is not None and segment.ended_at is not None
+    ]
+    ordered = sorted(timed, key=lambda segment: segment.started_at or 0.0)
+    for earlier, later in zip(ordered, ordered[1:]):
+        if (later.started_at or 0.0) < (earlier.ended_at or 0.0):
+            warnings.append(
+                f"logs overlap in time: {Path(earlier.path).name} and "
+                f"{Path(later.path).name} were written concurrently — two "
+                "processes may have been running against one entity"
+            )
+    for segment in segments:
+        if segment.events and segment.started_at is None:
+            warnings.append(
+                f"{Path(segment.path).name}: no event carried a parseable "
+                "timestamp; its events sort after everything that did"
+            )
+    return warnings
 
 
 def analyze_events(
@@ -527,6 +812,10 @@ class _Accumulator:
             self._consume_memory_event(event_type, data)
         elif event_type.startswith("tool."):
             self._consume_tool_event(event_type, data)
+        elif event_type == "log.opened":
+            # One per process that wrote into this log. With rotation that is
+            # one per file; without it, it is how many boots share the file.
+            self.continuity.log_opens += 1
         elif event_type == "net_request":
             self._consume_net_request(data)
         elif event_type in ("llm.health", "llm.prewarm"):
@@ -1177,6 +1466,16 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
         lines.append(f"started          {_iso(meta.started_at)}")
         lines.append(f"ended            {_iso(meta.ended_at)}")
     lines.append(f"duration         {_duration(meta.duration_seconds)}")
+    if len(meta.segments) > 1 and meta.covered_seconds is not None:
+        lines.append(
+            f"logged           {_duration(meta.covered_seconds)} across "
+            f"{len(meta.segments)} logs"
+            + (
+                f" ({_duration(round(meta.duration_seconds - meta.covered_seconds, 3))} "
+                "between them)"
+                if meta.duration_seconds is not None else ""
+            )
+        )
     lines.append(
         f"ticks            {meta.ticks}"
         + (f" (#{meta.first_tick}–#{meta.last_tick})" if meta.first_tick is not None else "")
@@ -1184,6 +1483,23 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
     )
     if meta.entity_ids:
         lines.append(f"entities         {', '.join(meta.entity_ids)}")
+
+    if len(meta.segments) > 1:
+        heading("LOGS MERGED (one file per boot)")
+        for segment in meta.segments:
+            span = (
+                f"{_iso(segment.started_at)[:19].replace('T', ' ')}Z "
+                f"+{_duration(segment.duration_seconds)}"
+                if segment.started_at is not None else "no timestamps"
+            )
+            ticks = (
+                f"{segment.ticks} ticks #{segment.first_tick}–#{segment.last_tick}"
+                if segment.first_tick is not None else f"{segment.ticks} ticks"
+            )
+            lines.append(
+                f"  {Path(segment.path).name:<30} {segment.events:>5} ev  "
+                f"{ticks:<20} {span}"
+            )
 
     decisions = analysis.decisions
     heading("DECISIONS")
@@ -1372,6 +1688,10 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
     heading("CONTINUITY")
     lines.append(
         f"boots {continuity.boots} ({continuity.resumed_boots} resumed from a snapshot)"
+        + (
+            f" · {continuity.log_opens} process(es) wrote these logs"
+            if continuity.log_opens else ""
+        )
     )
     lines.append(
         f"snapshots {continuity.snapshots} "

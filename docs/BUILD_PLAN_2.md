@@ -345,7 +345,7 @@ DECISIONS.md carries the confound flag.
   1200-tick drive simulation and a control proving the pre-Phase-E numbers fail it);
   suite is 1234 green.
 
-### Phase F — Operational quality of life [STATUS: NOT STARTED]
+### Phase F — Operational quality of life [STATUS: COMPLETE]
 
 - Log rotation: each boot writes logs/events-<boot-timestamp>.jsonl.
   `prometheus analyze` accepts multiple files and/or a glob and merges
@@ -361,6 +361,28 @@ DECISIONS.md carries the confound flag.
 
 **Done when:** two boots produce two log files; analyze merges them; the
 README table is accurate per test_docs.py.
+
+**State delta:**
+- `events/logger.boot_log_path` derives `logs/events-<UTC stamp>.jsonl` per boot
+  (`logging.rotate_per_boot`, default on; same-second boots get `-2`, the file is
+  created at construction, direct `EventLogger(path)` still writes that path), and
+  each file opens with a `log.opened` line carrying its own naming provenance —
+  which is also how many boots share a *non*-rotated log.
+- `analysis.analyze_files` / `resolve_log_paths` merge several files, a glob or a
+  directory **by event timestamp**; `RunMeta.segments` is the per-boot breakdown,
+  `covered_seconds` separates logging from downtime, and `seconds_per_tick` is
+  pooled inside boots so gaps are not counted as ticking. One file behaves exactly
+  as before (asserted); `prometheus analyze` defaults to `logs/events*.jsonl`.
+- `memory/onnx_threads.configure_onnx_threads` presets `intra_op_num_threads`
+  (`memory.onnx_intra_op_threads`, default 1) before ChromaDB builds its embedding
+  session, so ORT writes no affinity plan and no per-thread stderr warnings; loud,
+  reversible, and covered by a test driving the real ChromaDB class.
+- Docs: OPERATIONS.md §6 watchdog follows the newest logs (+ the upgrade hazard),
+  §7 documents rotation, new §11 documents the onnx workaround; README status
+  table, "Analysing a run", roadmap and test counts updated; `test_docs.py` now
+  pins the rotation default and every Build Plan 2 phase's artifact.
+- `tests/test_operational_qol.py` (58 tests, incl. two real boots leaving two logs
+  that analyze then merges); suite is 1296 green.
 
 ## Engineering norms
 
