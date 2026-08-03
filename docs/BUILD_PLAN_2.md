@@ -1,0 +1,277 @@
+# Prometheus Build Plan 2: Close the Say–Do Gap
+
+You are working on Prometheus, an existing cognitive architecture for an
+autonomous digital entity. This is the second phased build plan, executed
+after the first plan (docs/BUILD_PLAN.md) completed and after three
+instrumented runs on real hardware surfaced the behavioral gaps this plan
+fixes. Read all of it before writing code.
+
+## Session protocol — start here, every session
+
+This plan is executed one phase per session, by fresh sessions with no
+memory of prior ones. This file plus the repo IS the inter-session memory.
+Boot sequence:
+
+1. Read this entire file.
+2. Read `docs/BUILD_PLAN.md` (the first plan — for architecture, hard
+   constraints, and engineering norms; its constraints remain in force).
+3. Read `docs/DECISIONS.md` in full. Judgment calls recorded there are
+   BINDING on your phase. Where they refine or override this plan's
+   sketches, they win.
+4. Read the "State delta" block under every phase below marked COMPLETE.
+5. Run `git log --oneline -30` and skim recent commits.
+6. Precedence rule: for COMPLETED phases, THE CODE WINS over this plan's
+   description. For your own phase, this plan and DECISIONS.md are
+   authoritative.
+7. Implement ONLY your assigned phase (the first phase marked NOT STARTED,
+   unless instructed otherwise). Do not start the next one.
+8. Exit protocol, before your final commit:
+   - Flip your phase heading's [STATUS] tag to COMPLETE.
+   - Append a "State delta" under your phase heading: 5 lines or fewer.
+   - Append your judgment calls to `docs/DECISIONS.md` under a
+     "Build Plan 2 — Phase <X>" heading, one paragraph of reasoning each.
+   - Re-read Hard Constraints (both plans) and confirm no violations.
+   - Update the README implementation-status table if your phase changed
+     what is wired.
+   - Commit with a clean, descriptive message.
+
+## Context: what the live runs found
+
+Three instrumented runs were performed on real hardware at commit 4742c32
+plus field fixes (two vLLM endpoints over Tailscale: qwen3-coder
+foreground on GPU 0, qwen25-7b background on GPU 1; Debian 12 LXC;
+review_mode on). The architecture largely works: forced-action rate
+0.84–3.96%, 100% of dreams llm_composed, identity reflection fired with
+full episode audit trails, the duplicate-goal guard suppressed a real
+duplicate on its first night, kill-file and restore drills were clean, and
+zero LLM/persistence failures occurred across 8 boots.
+
+The findings below are behavioral gaps, all evidenced in the operator's
+archived run logs (run-001/002/003). Do NOT invent additional findings;
+fix these.
+
+**F1 — User directives never become goals.** The operator instructed the
+entity via chat to write and execute a specific script. The entity replied
+"I'm ready to execute the code now" (tick 306), then returned to its
+self-spawned goal on the next tick and never touched the task. Chat
+messages reach `generate_chat_response` but nothing routes user intent
+into the goal store. The entity cannot be directed.
+
+**F2 — Describing work satisfies the same drives as doing it.** Across 339
+ticks the entity wrote 14 markdown/design documents about tasks and
+successfully executed zero code, while repeatedly narrating imminent
+execution ("I'll execute the script now" → writes another .md). Its own
+dreams recorded the drift accurately ("I decide to write a script... I
+pause to document my thoughts in a markdown file"). write_file on prose
+feeds competence/expression as much as execution would, and is easier, so
+it always wins.
+
+**F3 — Unusable tool args downgrade to WAIT with no feedback.** 14+
+execute_code decisions produced result='Waiting'
+(parse_path=structured+arg_downgrade_wait). The model chose to execute;
+the args failed validation; the decision silently became WAIT. The entity
+never learns why nothing happened, so it cannot correct.
+
+**F4 — The rate limiter is invisible to the entity, so it confabulates.**
+110 rate_limited_rest substitutions read to the entity as spontaneous
+rest. Its chat messages show it inventing explanations ("entering rest
+mode suggests the system has limitations"), and identity reflection then
+canonized the misreading as interests ("AI limitations and workarounds").
+A safety rail became personality via misattribution.
+
+**F5 — Identity mutations accepted placeholder text.** A reflection pass
+stored interest="new interest this experience revealed" and value="new
+value" — the schema's field descriptions echoed back verbatim — and
+`identity.narrative_updated` events carry empty `detail`, so the
+before/after required by Hard Constraint 5 is not in the log.
+
+**F6 — Stale beliefs outlive fixed defects.** `code_executor` spawned
+"python", absent in the Debian 12 LXC (Errno 2). After the operator fixed
+the environment, the entity kept narrating "execution restrictions" for
+200+ ticks: the belief persisted via (a) near-duplicate working-memory
+items re-injecting themselves each tick, (b) the knowledge graph
+("file system" became a consolidated concept), and (c) goal descriptions
+("while working within file operation constraints").
+
+**F7 — Drive tuning defaults are wrong at real cadence.** Curiosity mean
+0.02–0.06 (dead by tick ~10 and never recovering), five drives pinned at
+0.95 for nearly the whole run, rest oscillating between
+satisfied-instantly and saturated.
+
+**Field fixes already landed** (pushed from the deployment; verify they
+are on main before Phase A and reconcile carefully — remember the Phase-4
+auto-merge lesson from DECISIONS.md): (a) web_search imports `ddgs`
+(the duckduckgo_search package was renamed); (b) empty search results
+return success=False with an error telling the entity to change the
+query; (c) `_format_results` appends a "fetch one of these URLs next"
+instruction; (d) the decision prompt gained a "WHAT JUST HAPPENED" block
+fed by new CognitiveContext keys `last_tool_name` / `last_action_result`,
+wired from the loop. Measured effect: a 37-search-zero-fetch loop became
+search→fetch→synthesize within ticks. These were live edits under time
+pressure: your Phase A hardens them with tests.
+
+## Hard constraints — both plans' constraints apply; do not optimize away
+
+1. CONTAINMENT as specified in docs/BUILD_PLAN.md, unchanged.
+2. Never strip or simplify existing behavior to make new features easier.
+3. Auditability: every new mutation, decision path, and suppression is a
+   distinct JSONL event or carries a provenance field.
+4. No new cloud dependencies.
+5. Old logs stay analyzable: `prometheus analyze` must keep working on
+   pre-existing logs; new fields are additive only.
+6. Tests green at every phase commit; never weaken an existing test.
+
+## Build phases — in order; commit at least once per phase
+
+### Phase A — Harden the field fixes [STATUS: NOT STARTED]
+
+- Verify the four field fixes above exist on main exactly once each (no
+  parallel implementations surviving a merge). Add the tests they shipped
+  without: ddgs import path, empty-search-is-failure regression, the
+  fetch-next hint in formatted results, and the WHAT JUST HAPPENED block
+  appearing in the decision prompt when last-action state exists (and
+  absent on the first tick).
+- `code_executor` must invoke `sys.executable`, never a bare "python".
+  Test asserts no bare "python" subprocess target in the module.
+- web_fetch failures (403/404/timeout) enter the existing failed-command
+  memory keyed by normalized URL, so decision warnings and the breaker
+  steer away from dead URLs instead of re-fetching them. Config knob for
+  how long a URL stays blocked. Event on each suppression.
+
+**Done when:** suite green; a mocked run shows a 403'd URL not re-fetched
+within the block window; no bare "python" anywhere in tools/.
+
+### Phase B — The directive channel (F1) [STATUS: NOT STARTED]
+
+User chat messages can create goals.
+
+- Detection of a directive (vs. plain conversation) must be honest:
+  LLM classification with a heuristic fallback, provenance-tagged like
+  every other two-tier path. Goal `origin="user_directive"` (extend the
+  existing origin vocabulary; do not invent a parallel field).
+- A directive goal: bypasses the novelty spawn gate but NOT the duplicate
+  guard; is exempt from review-mode pending by default — the user asking
+  IS the approval; record this reasoning in DECISIONS.md and add a config
+  flag for operators who want directives reviewed anyway; carries strong
+  selection weight so it shapes the next tick rather than waiting its
+  turn; derives its next_actions and completion criteria from the
+  directive text.
+- The chat reply acknowledges the created goal by title. The Observer's
+  Goals panel shows directive origin visibly.
+- New config block with documented defaults in config.example.yaml.
+
+**Done when:** with a mocked LLM, an integration test sends a directive
+via the chat path and asserts: a goal exists with origin=user_directive,
+it is selected on the next think-tick, and its top next_action derives
+from the directive. A conversational message ("how are you feeling?")
+spawns nothing.
+
+### Phase C — Honest feedback (F3, F4) [STATUS: NOT STARTED]
+
+1. An arg-downgraded decision surfaces WHY in the next tick's
+   perception/prompt: which tool, which args failed validation, and a
+   valid example call for that tool (from the existing per-tool examples
+   in the decision prompt — do not duplicate them; reference one source).
+   The entity must be able to correct itself; today it cannot.
+2. Rate-limit substitutions become visible to the entity: the perception
+   summary states plainly that its chosen action was withheld by the
+   operator's rate limit and when the next slot frees, instead of
+   masquerading as chosen rest. The emotional appraisal of a withheld
+   action must differ from chosen rest — mild frustration is the honest
+   signal. Keep `parse_path=rate_limited_rest` and all existing events
+   unchanged (constraint 5).
+
+**Done when:** tests assert (a) the downgrade reason appears in the next
+tick's prompt and is absent when nothing downgraded; (b) after a
+rate-limited substitution the perception summary names the rate limit;
+(c) appraisal produces a different valence shift for withheld-vs-chosen
+rest.
+
+### Phase D — Doing vs. describing (F2) [STATUS: NOT STARTED]
+
+The drive-satisfaction and goal-progress paths must distinguish execution
+from documentation. Direction, with exact calibration recorded in
+DECISIONS.md:
+
+- write_file and journal satisfy expression, not competence.
+- Competence satisfaction keys on execute_code/shell success and on
+  artifacts that ran.
+- The progress heuristic must not mark an execution-type next_action done
+  via a write_file whose payload is prose about the action. (The tool
+  match rule from Build Plan 1 Phase 2 is the code to revisit; keep its
+  false-negative bias.)
+- Do NOT nerf writing as an activity. The entity should still write; it
+  should no longer be paid competence for it.
+
+**Done when:** a mocked sequence "next_action wants execute_code; entity
+write_files an essay about it" leaves the next_action open and competence
+unsatisfied; the same sequence ending in a successful execute_code closes
+it and satisfies competence.
+
+### Phase E — Memory and identity hygiene (F5, F6, F7) [STATUS: NOT STARTED]
+
+1. Identity reflection validates mutations before applying: reject values
+   that echo schema field descriptions, are placeholders, or are
+   empty/whitespace; narrative updates must carry non-empty before/after
+   in the event payload (Hard Constraint 5). A rejected mutation logs a
+   distinct event with the rejected payload and reason. Identity
+   reflection still fails loudly rather than falling back (Build Plan 1
+   Phase 4 decision stands).
+2. Working memory dedupes on add: a new item sufficiently similar
+   (~0.8, config) to an existing item refreshes/boosts that item instead
+   of duplicating it. Reuse the goal guard's Jaccard similarity — do not
+   introduce a third similarity function into the codebase.
+3. Drive retuning: curiosity must survive contact with reality; rest must
+   not spiral. Retune decay/satisfaction defaults, validated by a mocked
+   long-run test asserting no drive pins >0.9 or <0.05 for an entire
+   simulated run. FLAG PROMINENTLY in DECISIONS.md: this changes measured
+   mechanisms and is a version confound for cross-run comparisons, per
+   docs/observations/README.md.
+
+**Done when:** placeholder mutations are rejected with events; the
+duplicate working-memory test passes; the long-run drive test passes;
+DECISIONS.md carries the confound flag.
+
+### Phase F — Operational quality of life [STATUS: NOT STARTED]
+
+- Log rotation: each boot writes logs/events-<boot-timestamp>.jsonl.
+  `prometheus analyze` accepts multiple files and/or a glob and merges
+  chronologically (the operator's "run-003" file silently contained an
+  entire night across 8 boots). Old single-file logs must remain
+  analyzable (constraint 5).
+- Suppress the onnxruntime thread-affinity stderr spam in containers by
+  setting the ONNX session thread count explicitly where chromadb's
+  embedding session is created if reachable from our code; otherwise
+  document the workaround in OPERATIONS.md.
+- Update the README implementation-status table and the roadmap for
+  everything this plan changed.
+
+**Done when:** two boots produce two log files; analyze merges them; the
+README table is accurate per test_docs.py.
+
+## Engineering norms
+
+Identical to docs/BUILD_PLAN.md: observability parity for every new
+mechanism, tests with mocked LLMs, type hints and pydantic consistency,
+config knobs documented in config.example.yaml, clean commits, small bugs
+fixed in place and noted, larger ones raised in DECISIONS.md.
+
+## Explicitly out of scope — do not build
+
+- Multi-agent anything.
+- The System-1 router from docs/FUTURE_ARCHITECTURE.md.
+- New tools that expand the entity's reach; any containment change.
+- Emotion-system redesign beyond the withheld-vs-chosen-rest appraisal
+  distinction in Phase C and the drive retuning in Phase E.
+
+## Definition of done for the whole plan
+
+From a fresh clone: tests green; a directive sent through chat becomes a
+selected goal with provenance; an arg-downgrade explains itself on the
+next tick; a rate-limited entity knows it was braked; writing an essay
+about a task no longer completes the task or feeds competence;
+placeholder identity mutations are impossible; duplicate thoughts do not
+accumulate; no drive flatlines; logs rotate per boot and analyze merges
+them. The one-line test of success: the operator can tell the entity to
+do a concrete thing, and the log shows a user_directive goal being
+pursued with real tool executions — not documented, done.
