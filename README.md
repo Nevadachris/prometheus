@@ -159,7 +159,7 @@ Every subsystem this README mentions, and what is actually wired.
 | Self-state persistence (atomic, schema-versioned) | **Built** | `core/self_state.py` |
 | Background mind — dreams, consolidation, identity, summaries | **Built** | `core/background.py` |
 | Identity evolution (interests, values, narrative, trait drift) | **Built** | `core/identity.py` + background |
-| Circuit breaker, thought dampening, failed-command memory | **Built** | `core/consciousness.py` |
+| Circuit breaker, thought dampening, failed-action memory (commands and dead URLs) | **Built** | `core/consciousness.py` |
 | Safety rails — rate limiter, kill file, egress audit | **Built** | `core/safety.py`, `tools/audit.py` |
 | LLM providers — anthropic, openai, openrouter, ollama, vllm | **Built** | `llm/` |
 | Two-endpoint topology (foreground / background GPUs) | **Built** | `config.py`, `llm/vllm.py` |

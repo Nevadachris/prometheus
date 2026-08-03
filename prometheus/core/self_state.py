@@ -144,6 +144,15 @@ class LoopSnapshot(BaseModel):
     consecutive_messages: int = 0
     pending_tool_intent: str | None = None
     last_action_result: str | None = None
+    last_tool_name: str | None = None
+    """The tool behind `last_action_result`. The pair is what the decision
+    prompt's "WHAT JUST HAPPENED" block is built from, and a half-restored
+    pair silently erases the block: the result would come back with no tool
+    to attribute it to, and the entity would wake up unable to see the
+    outcome it was in the middle of reacting to. Absent in Phase-1..6
+    snapshots, which restore with no attribution — and therefore no block —
+    exactly as they did before this field existed."""
+
     current_thought: ThoughtSnapshot | None = None
     used_actions: list[str] = Field(default_factory=list)
     tools_used_this_session: list[str] = Field(default_factory=list)

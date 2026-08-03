@@ -332,6 +332,28 @@ jq -r 'select(.event_type=="net_request") | .data.host' logs/events.jsonl \
   | sort | uniq -c | sort -rn
 ```
 
+### Dead URLs are not re-fetched
+
+A `web_fetch` that fails — 403, 404, timeout, connection refused — is
+remembered under its normalized URL in the same memory that remembers failed
+shell commands. For the next `search.fetch_block_ticks` ticks (default 100)
+the entity is both *warned* about that page in its perception summary and
+*refused* a second attempt at it, with the refusal logged as
+`tool.fetch_suppressed` and explained to the entity in the result it reads on
+the next tick. The circuit breaker is refused too: a goal whose next action
+points at a dead page cannot force the fetch.
+
+This is steering, not a containment rail — it exists because a page that will
+not load stays not loading, and re-requesting it burns the action budget the
+rate limiter is guarding. Set `search.fetch_block_ticks: 0` to disable the
+block; failures are still recorded, so the warnings remain.
+
+```bash
+# pages the entity kept reaching for after they died
+jq -r 'select(.event_type=="tool.fetch_suppressed") | .data.url_key' \
+  logs/events.jsonl | sort | uniq -c | sort -rn
+```
+
 ### Goal review mode
 
 With `goals.review_mode: true`, newly spawned goals start `pending` and never

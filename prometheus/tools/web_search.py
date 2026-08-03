@@ -1,8 +1,11 @@
 """Web search tool — allows the entity to search the internet.
 
 Satisfies curiosity and novelty drives by enabling information discovery.
-Supports multiple search providers: Brave Search API (primary), duckduckgo-search
-(fallback), and DuckDuckGo Instant Answer API (last resort).
+Supports multiple search providers: Brave Search API (primary), the `ddgs`
+library (fallback), and DuckDuckGo Instant Answer API (last resort).
+
+All three providers answer to one contract: results, or an honest failure that
+names what to change. See `no_results` and `FETCH_NEXT_HINT`.
 """
 
 from __future__ import annotations
@@ -21,9 +24,46 @@ logger = logging.getLogger(__name__)
 BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 DDG_INSTANT_ANSWER_URL = "https://api.duckduckgo.com/"
 DDG_LIBRARY_URL = "https://duckduckgo.com/"
-"""The `duckduckgo_search` library makes its own requests, so this is the host
-it is known to call rather than a URL this module builds. It is audited as an
+"""The `ddgs` library makes its own requests, so this is the host it is known
+to call rather than a URL this module builds. It is audited as an
 intent-to-request: the alternative is a silent egress path."""
+
+FETCH_NEXT_HINT = (
+    "NEXT STEP: these are titles and snippets only. To actually learn "
+    "something, use web_fetch on one of the URLs above and read it. "
+    "Do not run this same search again."
+)
+"""Appended to every formatted result set. A search returns titles and
+snippets, which read like knowledge and are not — the entity searched 37 times
+without a single fetch before this line existed. It names the next tool by
+name because that is the step it was failing to take."""
+
+DDG_LIBRARY_PACKAGE = "ddgs"
+"""The import name of the DuckDuckGo client library. `duckduckgo_search` was
+renamed to `ddgs` upstream; the declared dependency in `pyproject.toml` must
+name the same package this module imports, or the library provider raises
+ImportError on every search and the tool silently degrades to the instant-
+answer API. `tests/test_field_fixes.py` pins the two together."""
+
+
+def no_results(query: str, source: str) -> ToolResult:
+    """The empty-search contract, defined once for every provider.
+
+    An empty result set is a FAILURE, not a success with sad prose. Returning
+    `success=True` there was measured doing real damage: the entity read "no
+    results found" as an accomplished search, curiosity was satisfied by the
+    non-answer, and it repeated the same query for dozens of ticks. The error
+    text tells it the one thing it can act on — change the query.
+    """
+    return ToolResult(
+        success=False,
+        error=(
+            f"No results found for '{query}'. Try DIFFERENT search terms — "
+            f"repeating this query will fail again."
+        ),
+        output="",
+        metadata={"query": query, "count": 0, "source": source},
+    )
 
 
 class WebSearchTool(BaseTool):
@@ -150,12 +190,7 @@ class WebSearchTool(BaseTool):
             })
 
         if not results:
-            return ToolResult(
-                success=False,
-                error=f"No results found for '{query}'. Try DIFFERENT search terms — repeating this query will fail again.",
-                output="",
-                metadata={"query": query, "count": 0, "source": "brave"},
-            )
+            return no_results(query, "brave")
 
         formatted = self._format_results(query, results)
         logger.info(f"Brave search for '{query}': {len(results)} results")
@@ -182,12 +217,7 @@ class WebSearchTool(BaseTool):
         raw_results = await loop.run_in_executor(None, _do_search)
 
         if not raw_results:
-            return ToolResult(
-                success=False,
-                error=f"No results found for '{query}'. Try DIFFERENT search terms — repeating this query will fail again.",
-                output="",
-                metadata={"query": query, "count": 0, "source": "duckduckgo"},
-            )
+            return no_results(query, "duckduckgo")
 
         results = [
             {
@@ -240,11 +270,9 @@ class WebSearchTool(BaseTool):
                         metadata={"query": query, "source": "duckduckgo_instant"},
                     )
 
-            return ToolResult(
-                success=True,
-                output=f"No results found for '{query}'. Try simpler or more specific terms.",
-                metadata={"query": query, "count": 0},
-            )
+            # The last-resort provider answers to the same contract as the
+            # other two: nothing found is a failure the entity can act on.
+            return no_results(query, "duckduckgo_instant")
         except Exception as e:
             return ToolResult(success=False, error=f"All search providers failed: {str(e)}")
 
@@ -261,9 +289,5 @@ class WebSearchTool(BaseTool):
                 lines.append(f"   {url}")
             lines.append(f"   {desc}")
             lines.append("")
-        lines.append(
-            "NEXT STEP: these are titles and snippets only. To actually learn "
-            "something, use web_fetch on one of the URLs above and read it. "
-            "Do not run this same search again."
-        )
+        lines.append(FETCH_NEXT_HINT)
         return "\n".join(lines)

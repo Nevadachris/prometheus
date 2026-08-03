@@ -1104,3 +1104,208 @@ limit. Both are now in the README's Tests section with the `ulimit -n 4096`
 incantation, and `tests/test_docs.py` pins them, because the definition of done
 for the whole engagement begins "from a fresh clone: tests green" and an
 undocumented prerequisite makes that claim false for everyone but its author.
+
+---
+
+## Build Plan 2 — Phase A — Harden the field fixes
+
+### The audit: all four fixes exist exactly once; one of them was two-thirds applied
+
+The phase opens by asking whether the four live edits survived as single
+implementations rather than as parallel copies of a merge. They did: one
+`WHAT JUST HAPPENED` block with one call site and one context builder feeding
+it, one fetch-next hint, one `ddgs` import. The empty-search fix is the
+exception, and not in the way the question anticipated — it was not duplicated,
+it was *incomplete*. `_brave_search` and `_ddg_search` were corrected to return
+`success=False`; `_ddg_instant_answer`, the last-resort provider, still
+answered an empty result set with `success=True` and the prose "No results
+found for '<query>'. Try simpler or more specific terms." That is precisely the
+defect the fix exists to remove: a non-answer that reads to the entity as an
+accomplished search, feeding curiosity with nothing and inviting the same query
+again. I completed the fix rather than writing a test that documents two
+providers being honest and one not, and hoisted the contract into a single
+`no_results(query, source)` helper so a fourth provider cannot be added with a
+fourth opinion about what "nothing found" means. Nothing was removed: the same
+sentence still reaches the entity, as an error it can act on rather than as an
+output it can mistake for information. A test asserts the string appears
+exactly once in the module.
+
+### The `ddgs` fix was inert on any fresh clone until `pyproject.toml` agreed
+
+`web_search.py` imports `ddgs`; `pyproject.toml` declared
+`duckduckgo-search>=8.0.0`. Both statements were true and together they were a
+bug: `pip install -e .` installed a package the code no longer imports, so the
+library provider raised `ImportError` inside `run_in_executor` on *every*
+search, the exception handler logged a warning, and the tool degraded silently
+to the instant-answer API — which, per the entry above, then reported its
+emptiness as success. The deployment happened to have `ddgs` installed by hand,
+which is why the field fix looked like it worked. Hardening a fix means making
+it true for someone who clones the repo, so the declared dependency is now
+`ddgs>=9.0.0`, and a test parses `pyproject.toml` and asserts the declared name
+matches the imported one. This is the same class of hazard as the Phase-4
+config merge recorded above: two files that must agree, no mechanism forcing
+them to, and a failure that presents as degraded behaviour rather than as an
+error.
+
+### Dead URLs go in the existing failed-action memory, not a second store
+
+The phase says failed fetches "enter the existing failed-command memory keyed
+by normalized URL", and taking that literally paid for itself. A failed
+`web_fetch` appends `(normalize_url(url), error, tick)` to the same
+`_failed_commands` list that holds failed shell commands, which means the
+warning the entity reads in its next perception summary and the block that
+refuses the re-fetch are the *same entry* — they cannot disagree, they restore
+together in the self-state snapshot, and no new bookkeeping had to be invented.
+The consequence to know about: that list keeps only the last ten failures, so a
+busy run can age a URL out early and `search.fetch_block_ticks` is a ceiling on
+how long a page stays blocked rather than a guarantee. I chose that over
+lengthening the list (which would change an existing mechanism for a reason
+unrelated to this phase) and over a parallel dictionary of blocked URLs (which
+is exactly the second definition the plan's "no parallel implementations"
+instruction is warning about). The knob is in **ticks**, not seconds, for two
+reasons: what is being bounded is retries — at most one fetch decision happens
+per tick — and the memory it reads already keeps tick numbers, so a second time
+basis inside one tuple would have meant changing the snapshot schema to carry a
+timestamp nothing else needed.
+
+### A suppressed fetch is a failed action, not a WAIT and not a rate-limit rest
+
+The obvious implementation of "don't re-fetch" is to drop the decision, and it
+is wrong here for the reason this whole build plan exists: F3 is a bug report
+about a chosen action silently becoming a WAIT with no feedback. So a
+suppressed fetch still returns an action result, and the result is a sentence
+naming the page, the tick it failed on, the error it failed with, how many
+ticks the block has left, and what to do instead — which lands in
+`last_action_result`, and therefore in the next tick's WHAT JUST HAPPENED
+block, in the entity's own words back at it. It is deliberately shaped as a
+failure, so the outcome appraisal, the drive frustration path and the goal's
+valence history all see it: a goal whose next action points at a dead page
+genuinely is not working, and should lose selection weight. That is the
+opposite of the Phase-5 call for the rate limiter, where the substitution was
+kept out of goal valence because the operator's brake is not the goal's fault —
+and the distinction is the point. A dead URL is the entity's own evidence about
+the world; a rate limit is somebody else's decision about the entity.
+
+### A suppression never re-records the failure, and never costs budget
+
+Two small choices with large consequences. The suppression path does **not**
+append a new entry to the failure memory: refreshing the timestamp every time
+the entity reached for the page would make the first 403 permanent, converting
+a bounded steering nudge into a lifetime ban that no test would ever notice
+because the mechanism would look like it was working. A test drives four
+suppressions inside a five-tick window and asserts the block still expires on
+the original schedule. And a suppressed fetch is checked *before* the rate
+limiter's charge, so it spends none of the action budget: nothing left the box,
+so nothing was spent on the world, which is the quantity Phase 5 said that rail
+measures. The cost of that choice is that a stubborn entity can attempt blocked
+fetches for free; it is bounded by the block window, it is loud in the log, and
+every attempt hands back the explanation, which is a better answer than
+charging the entity for an action that did not happen.
+
+### The suppression is a `tool.*` event, because it is not a safety rail
+
+`safety.rate_limited` and `safety.kill_file` mean "the operator's containment
+refused this". A dead-URL block is the entity steering itself on its own
+evidence, and filing it under `safety.` would blur the one namespace whose
+whole value is that every entry in it is a rail firing. So the new event type
+is `tool.fetch_suppressed`, carrying the suppressed args, the normalized URL
+key, the remembered error, the tick that failed and the ticks remaining;
+`prometheus analyze` counts it as `tools.fetch_suppressed` with a per-URL
+breakdown, following the `goals.spawns_suppressed` precedent that a suppression
+should be a run statistic rather than a grep. It is counted separately from
+tool uses and from `net_request`s on purpose: a suppression ran no tool and
+opened no socket, so folding it into either would inflate both the failure rate
+and the egress record with events that did not happen.
+
+### The circuit breaker gets no exemption — and its last resort was one tool short
+
+A forced action is still an action (Phase 5's finding about the rate limiter),
+so the breaker must not be able to force a fetch of a page the block is
+refusing: a goal whose top `next_action` carries an explicit dead URL would
+otherwise re-request it every time contemplation tripped the breaker, which is
+the exact loop this mechanism exists to end. The block is applied inside
+`_select_forced_action`'s `derive()` closure, so it reuses the existing "skip
+any tool whose args cannot be honestly derived" path rather than adding a
+second refusal site. Writing the test for it surfaced a pre-existing bug worth
+recording: after the per-drive preferences and the non-journal sweep, the last
+resort tried `available_tools[0]` **only**, so a registry whose first tool
+could not derive args (a blocked URL, a `web_search` with no goal and no
+thought) returned no forced action at all even when journal was sitting right
+there. Fixed in place per the engineering norms by iterating the list instead
+of indexing it — a strict superset of the old behaviour, since the first entry
+is still tried first.
+
+### `sys.executable`, resolved per call, and what "no bare python in tools/" means
+
+`code_executor` spawned `"python"`, which does not exist on Debian 12 — every
+execution attempt died with Errno 2 for a whole run, and because the entity
+could not see why, it narrated "execution restrictions" for 200+ ticks
+afterwards (F6's persistence is a separate phase; the cause was this line). It
+now spawns `sys.executable`, resolved inside a `_interpreter()` helper on each
+call rather than captured at construction, so a test can point it elsewhere by
+patching `sys.executable` and so an embedded interpreter with an empty
+`sys.executable` degrades to `python3` on PATH instead of trying to exec the
+empty string. The done-when says "no bare 'python' anywhere in `tools/`", and
+`shell.py` contains the literal `"python -c"` — in `_is_complex_command`, which
+inspects *the entity's own command text* to decide whether it needs base64
+tempfile routing over SSH. That is a string being read, not a process being
+started, and deleting it would strip working behaviour (constraint 2) to
+satisfy a `grep`. The test therefore asserts the property the done-when is
+actually about: an AST sweep over every module in `prometheus/tools/` finds no
+subprocess spawn whose target literal is a python interpreter name.
+
+### `last_tool_name` joins the snapshot, because half a pair erases the block
+
+`LoopSnapshot` already persisted `last_action_result`; the field fix added
+`_last_tool_name` beside it and did not persist it. The WHAT JUST HAPPENED
+block requires both, so the fix worked until the first restart and then
+silently stopped working — the entity woke with the result of its last action
+restored and no attribution for it, so the block was omitted and nobody could
+tell from the outside. The field is optional with a `None` default, so
+Phase-1..6 snapshots restore exactly as they did before (tested), and the pair
+now travels together for the same reason Phase 1 persisted the in-flight
+thought: what the entity was in the middle of reacting to belongs to the
+entity, not to the process.
+
+### Bug fixed in passing: an uppercase scheme was mangled into a nested URL
+
+`WebFetchTool.execute` prepended `https://` when the URL did not
+`startswith(("http://", "https://"))` — a case-sensitive test, so
+`HTTPS://Example.com/a` became `https://HTTPS://Example.com/a` and the fetch
+failed on a URL the entity had written correctly. Harmless-looking until this
+phase, where the loop must key a failure under the same page identity the tool
+requested; a mangled request and a clean key would have blocked the wrong
+thing. Both now go through one `ensure_scheme()` helper. `normalize_url()`
+itself collapses case, the implicit scheme, a default port, a trailing slash
+and the fragment, and deliberately preserves the query string and the scheme —
+`?q=a` and `?q=b` are different pages, and http and https on one host can
+genuinely behave differently.
+
+### A suppressed tick still reads as a failed attempt in the statistics
+
+The suppression is counted in its own field (`tools.fetch_suppressed`, with a
+per-URL breakdown) and contributes to neither `total_uses` nor `net_requests`,
+because no tool ran and no socket opened. But the *tick* that decided the fetch
+is still logged with `tool_name=web_fetch, tool_success=false`, so the run's
+failure rate includes it. That is deliberate, and it is the same reasoning the
+duplicate-goal guard was given: a mechanism that quietly makes a night look
+calmer than it was is a worse instrument than no mechanism. An entity that
+spends forty ticks reaching for pages it has already been told are dead has a
+real problem, and the honest place for it to show up is the web_fetch failure
+rate — with `tools.fetch_suppressed` beside it to say how much of that was the
+page failing versus the loop refusing to ask again. Marking the tick ungraded
+instead would have been the tempting alternative and is worse in a third way:
+`prometheus analyze` reports ungraded uses as a data-quality warning, so the
+run would look like the log was broken rather than like the entity was stuck.
+
+### Only fetches and commands are blocked; a failed search is not
+
+`_failure_memory_key` covers `shell`, `execute_code` and `web_fetch`, and stops
+there. A failed search is deliberately absent even though it is the other
+tool this phase touched: the corrective action for an empty search is a
+different query, the tool's own error already says so in those words, and
+keying a block on the query string would punish exactly the rephrasing the
+error is asking for. The rule that decides membership is whether the failure
+says something reusable about the world — a page that will not load stays not
+loading, a command that errored will error again, a query that found nothing is
+a sentence the entity can simply rewrite.

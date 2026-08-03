@@ -10,6 +10,7 @@ import html.parser
 import logging
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -23,6 +24,69 @@ _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_HAS_SCHEME = re.compile(r"^https?://", re.IGNORECASE)
+
+
+def ensure_scheme(url: str) -> str:
+    """Add the implicit `https://` to a bare host, once and case-insensitively.
+
+    `"HTTPS://Example.com".startswith("https://")` is False, so a literal
+    prefix test turns a perfectly good URL into `https://HTTPS://Example.com`.
+    The fetch tool and the URL normalizer share this so a page cannot be
+    requested under one spelling and remembered under another.
+    """
+    candidate = (url or "").strip()
+    if not candidate or _HAS_SCHEME.match(candidate):
+        return candidate
+    return "https://" + candidate
+
+
+def normalize_url(url: str) -> str:
+    """Canonical key for one web page — how a dead URL is remembered.
+
+    A 403 is a property of a page, not of the exact string the entity typed,
+    so the failed-fetch memory in `ConsciousnessLoop` keys on this rather than
+    on raw args: `Example.com/a/`, `https://example.com/a` and
+    `https://example.com/a#intro` are one dead page, and re-typing it with a
+    trailing slash must not buy a fresh attempt.
+
+    Normalizes: the implicit `https://` the tool itself prepends, case in
+    scheme and host, a default port, a trailing slash, and the fragment (which
+    the server never sees). Deliberately preserved: the query string (a
+    different query is a different page) and the scheme (http and https can
+    behave differently on the same host).
+
+    Returns the lowercased input when the URL cannot be parsed — an
+    unparseable string is still a thing the entity can retype, and a key is
+    better than a crash.
+    """
+    # Same coercion `WebFetchTool.execute` applies before requesting.
+    candidate = ensure_scheme(url)
+    if not candidate:
+        return ""
+
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return candidate.lower()
+
+    if not host:
+        return candidate.lower()
+
+    scheme = (parsed.scheme or "https").lower()
+    if port is not None and port != _DEFAULT_PORTS.get(scheme):
+        host = f"{host}:{port}"
+
+    path = (parsed.path or "").rstrip("/")
+    key = f"{scheme}://{host}{path}"
+    if parsed.query:
+        key = f"{key}?{parsed.query}"
+    return key
+
 
 # Tags whose content should be removed entirely (not just the tags)
 _STRIP_CONTENT_TAGS = {
@@ -138,9 +202,9 @@ class WebFetchTool(BaseTool):
         if not url:
             return ToolResult(success=False, error="No URL provided")
 
-        # Basic URL validation
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
+        # Basic URL validation — a bare host gets the implicit scheme, and a
+        # URL that already carries one keeps it whatever its case.
+        url = ensure_scheme(url)
 
         # Audit BEFORE the request: a fetch that hangs or dies is exactly the
         # one an operator needs to find in the log.
@@ -194,28 +258,43 @@ class WebFetchTool(BaseTool):
                 metadata={"url": url, "chars": len(text)},
             )
 
+        # Every failure carries `url_key` — the normalized page identity the
+        # loop's failed-fetch memory blocks on. Deriving it here rather than
+        # in the loop keeps one definition of "which page failed".
         except httpx.HTTPStatusError as e:
-            return ToolResult(
-                success=False,
-                error=f"HTTP {e.response.status_code} error fetching {url}",
+            return self._failure(
+                url, f"HTTP {e.response.status_code} error fetching {url}",
+                failure="http_status", status_code=e.response.status_code,
             )
         except httpx.TooManyRedirects:
-            return ToolResult(
-                success=False,
-                error=f"Too many redirects (>{self._max_redirects}) for {url}",
+            return self._failure(
+                url, f"Too many redirects (>{self._max_redirects}) for {url}",
+                failure="too_many_redirects",
             )
         except httpx.ConnectError:
-            return ToolResult(
-                success=False,
-                error=f"Could not connect to {url}",
+            return self._failure(
+                url, f"Could not connect to {url}", failure="connect_error",
             )
         except httpx.TimeoutException:
-            return ToolResult(
-                success=False,
-                error=f"Timeout fetching {url} (>{self._timeout}s)",
+            return self._failure(
+                url, f"Timeout fetching {url} (>{self._timeout}s)",
+                failure="timeout",
             )
         except Exception as e:
-            return ToolResult(
-                success=False,
-                error=f"Error fetching {url}: {str(e)}",
+            return self._failure(
+                url, f"Error fetching {url}: {str(e)}", failure="error",
             )
+
+    @staticmethod
+    def _failure(url: str, error: str, failure: str, **extra: Any) -> ToolResult:
+        """A failed fetch, tagged with the page identity that failed."""
+        return ToolResult(
+            success=False,
+            error=error,
+            metadata={
+                "url": url,
+                "url_key": normalize_url(url),
+                "failure": failure,
+                **extra,
+            },
+        )

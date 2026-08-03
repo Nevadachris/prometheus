@@ -177,6 +177,16 @@ class ToolStats(BaseModel):
     net_requests_by_host: dict[str, int] = Field(default_factory=dict)
     """Egress audit summary: every host the entity reached, and how often."""
 
+    fetch_suppressed: int = 0
+    """web_fetch calls refused because the page was already known dead. Counted
+    separately from failures — a suppression made no request, so folding it in
+    would inflate both the failure rate and the egress count. A run where this
+    climbs is a run where the entity kept reaching for a page it had already
+    been told about."""
+
+    fetch_suppressed_by_url: dict[str, int] = Field(default_factory=dict)
+    """Normalized URL → how often the entity reached for it after it died."""
+
 
 class BackgroundStats(BaseModel):
     """The second, slower loop: what it produced while nobody was looking."""
@@ -429,6 +439,8 @@ class _Accumulator:
             self._consume_self_state_event(event_type, data)
         elif event_type.startswith("safety."):
             self._consume_safety_event(event_type, data)
+        elif event_type.startswith("tool."):
+            self._consume_tool_event(event_type, data)
         elif event_type == "net_request":
             self._consume_net_request(data)
         elif event_type in ("llm.health", "llm.prewarm"):
@@ -698,6 +710,19 @@ class _Accumulator:
             self.safety.kill_file_phases[phase] = (
                 self.safety.kill_file_phases.get(phase, 0) + 1
             )
+
+    def _consume_tool_event(self, event_type: str, data: dict[str, Any]) -> None:
+        """Tool-layer refusals: actions the loop declined to run on its own
+        evidence, which leave no trace in the tick's tool counts because no
+        tool ran."""
+        subtype = event_type.split(".", 1)[1]
+        if subtype == "fetch_suppressed":
+            self.tools.fetch_suppressed += 1
+            url = data.get("url_key") or data.get("url")
+            if isinstance(url, str) and url:
+                self.tools.fetch_suppressed_by_url[url] = (
+                    self.tools.fetch_suppressed_by_url.get(url, 0) + 1
+                )
 
     def _consume_net_request(self, data: dict[str, Any]) -> None:
         self.tools.net_requests += 1
@@ -1060,6 +1085,15 @@ def format_report(analysis: RunAnalysis, *, width: int = 78) -> str:
             f"  {tool:<16} {uses:>4} uses  {failures:>3} failed  "
             f"({rate(tools.failure_rate_by_tool.get(tool), 0)})"
         )
+    if tools.fetch_suppressed:
+        lines.append(
+            f"fetches suppressed {tools.fetch_suppressed}  "
+            f"(dead URLs the entity reached for again)"
+        )
+        for url, count in sorted(
+            tools.fetch_suppressed_by_url.items(), key=lambda kv: kv[1], reverse=True,
+        )[:5]:
+            lines.append(f"  {url[:60]:<60} {count}")
     if tools.net_requests:
         lines.append(f"outbound requests {tools.net_requests}")
         for host, count in sorted(
