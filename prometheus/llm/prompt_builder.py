@@ -21,6 +21,11 @@ class CognitiveContext(dict):
         knowledge: dict | None — semantic-memory facts relevant to the active
             goal ({"concepts": [...], "facts": [...]}), written by the
             background mind's consolidation pass
+        last_tool_name: str | None — the tool the previous action ran
+        last_action_result: str | None — what that action returned. Together
+            with `last_tool_name` this builds the decision prompt's "WHAT JUST
+            HAPPENED" block; both must be present or the block is omitted,
+            which is what makes it absent on the first tick of a cold boot.
     """
 
     pass

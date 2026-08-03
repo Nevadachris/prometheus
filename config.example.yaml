@@ -296,6 +296,15 @@ search:
   country: "us"
   search_lang: "en"
   fetch_max_chars: 4000                    # Max chars returned by web_fetch tool
+  # How long a URL that failed to fetch (403 / 404 / timeout / connect error)
+  # stays blocked, in TICKS. The failure is remembered under its normalized
+  # URL in the same memory that remembers failed shell commands, so the entity
+  # both sees it warned in its next perception summary and is refused a
+  # re-fetch — with a `tool.fetch_suppressed` event and an explanation it can
+  # act on. The block also ends early if the failure ages out of the 10-entry
+  # failure memory, so this is a ceiling rather than a guarantee.
+  # 0 disables blocking; failures are still recorded, so the warnings remain.
+  fetch_block_ticks: 100
 
 # ─── VM Access ───────────────────────────────────────────────────────────────
 # Give the entity SSH access to a personal Linux VM for building projects,

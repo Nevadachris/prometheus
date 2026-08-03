@@ -297,6 +297,38 @@ class EventLogger:
             entity_id=entity_id,
         )
 
+    async def log_tool_event(
+        self,
+        subtype: str,
+        tool: str,
+        reason: str,
+        data: dict[str, Any] | None = None,
+        entity_id: str = "default",
+    ) -> None:
+        """Log a tool-layer decision the loop made *instead of* running a tool.
+
+        Distinct from `safety.*`, which is containment (what the operator will
+        not let the entity do), and from the tick's own tool record, which is
+        what actually ran. This is the entity steering itself: an action it
+        chose, refused on the evidence of its own memory, and was told about.
+        A suppression with no event is indistinguishable from a tool that
+        silently did nothing — the failure mode this whole phase is about.
+
+        Args:
+            subtype: E.g. "fetch_suppressed".
+            tool: The tool whose call was suppressed.
+            reason: Provenance — why (e.g. "url_recently_failed").
+            data: Event-specific payload (the args suppressed, the remembered
+                failure, how much of the block window is left).
+            entity_id: The entity ID.
+        """
+        await self.log(
+            event_type=f"tool.{subtype}",
+            data={"tool": tool, "reason": reason, **(data or {})},
+            trigger=reason,
+            entity_id=entity_id,
+        )
+
     async def log_net_request(
         self,
         tool: str,

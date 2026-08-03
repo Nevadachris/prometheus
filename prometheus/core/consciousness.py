@@ -53,6 +53,7 @@ from prometheus.memory.procedural import ProceduralMemory
 from prometheus.memory.consolidation import ConsolidationEngine
 from prometheus.memory.dreaming import DreamingEngine
 from prometheus.tools.registry import ToolRegistry
+from prometheus.tools.web_fetch import normalize_url
 from prometheus.events.bus import EventBus
 from prometheus.events.logger import EventLogger
 from prometheus.llm.base import LLMProvider
@@ -248,7 +249,10 @@ class ConsciousnessLoop:
         # Novelty tracking: remember which actions have been taken this session
         self._used_actions: set[str] = set()
         self._tools_used_this_session: set[str] = set()
-        # Failed command memory: [(command, error, tick_number)]
+        # Failed command memory: [(command, error, tick_number)]. Shell and
+        # execute_code are keyed by the command text; web_fetch is keyed by
+        # `normalize_url(url)`, so a dead page is remembered the same way a
+        # dead command is — one memory, one warning path, one restore.
         self._failed_commands: list[tuple[str, str, int]] = []
         # Successful command memory: [(command_pattern, result_hash, tick_number)]
         self._recent_commands: list[tuple[str, str, int]] = []
@@ -278,6 +282,9 @@ class ConsciousnessLoop:
         # Goal references travel in the snapshot from Phase 1 so that Phase 2's
         # goal layer inherits continuity instead of having to add it.
         self._goal_refs: GoalRefsSnapshot = GoalRefsSnapshot()
+
+        # web_fetch steering: how long a URL that failed stays blocked.
+        self._search_config = config.search
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -807,6 +814,7 @@ class ConsciousnessLoop:
             consecutive_messages=self._consecutive_messages,
             pending_tool_intent=self._pending_tool_intent,
             last_action_result=self._last_action_result,
+            last_tool_name=self._last_tool_name,
             current_thought=thought,
             used_actions=sorted(self._used_actions),
             tools_used_this_session=sorted(self._tools_used_this_session),
@@ -826,6 +834,7 @@ class ConsciousnessLoop:
         self._consecutive_messages = loop.consecutive_messages
         self._pending_tool_intent = loop.pending_tool_intent
         self._last_action_result = loop.last_action_result
+        self._last_tool_name = loop.last_tool_name
         self._used_actions = set(loop.used_actions)
         self._tools_used_this_session = set(loop.tools_used_this_session)
         self._failed_commands = [tuple(cmd) for cmd in loop.failed_commands]
@@ -1423,6 +1432,16 @@ class ConsciousnessLoop:
         self._last_tool_success = None
 
         if decision.action_type == ActionType.TOOL_USE and decision.tool_name:
+            # A page this entity already watched fail is not fetched again
+            # while its block window lasts. Checked first — before the
+            # snapshot, before the rate-limit charge — because nothing leaves
+            # the box, so nothing is spent. What the entity gets instead is a
+            # result that names the page and says why; a silent no-op here
+            # would be the same defect as an arg-downgrade to WAIT.
+            suppressed = await self._suppress_blocked_fetch(decision)
+            if suppressed is not None:
+                return suppressed
+
             # Snapshot before anything that can hang, crash the process, or
             # change the world — a kill during the action then costs the
             # action, not the session.
@@ -1451,12 +1470,19 @@ class ConsciousnessLoop:
             action_desc = f"Used {decision.tool_name}"
             outcome = result.output if result.success else f"Error: {result.error}"
 
-            # Track failed commands so we don't repeat them
-            if not result.success and decision.tool_name in ("shell", "execute_code"):
-                cmd = str(decision.tool_args.get("command", decision.tool_args.get("code", "")))
-                self._failed_commands.append((cmd[:200], str(result.error)[:200], self._tick_number))
-                # Keep only last 10 failures
-                self._failed_commands = self._failed_commands[-10:]
+            # Track failed actions so we don't repeat them. Shell and
+            # execute_code are keyed by their command text as they always
+            # were; a failed web_fetch joins the same memory keyed by its
+            # normalized URL, which is what turns "this page is dead" into
+            # both a warning the entity reads and a block it cannot walk into.
+            if not result.success:
+                failure_key = self._failure_memory_key(decision)
+                if failure_key:
+                    self._failed_commands.append(
+                        (failure_key, str(result.error)[:200], self._tick_number),
+                    )
+                    # Keep only last 10 failures
+                    self._failed_commands = self._failed_commands[-10:]
 
             # Track successful commands to detect repetitive patterns
             if result.success and decision.tool_name in ("shell", "execute_code"):
@@ -1520,6 +1546,122 @@ class ConsciousnessLoop:
             return "Entered rest mode"
 
         return "Waiting"
+
+    # ── Failed-action memory (commands and dead URLs) ─────────────────────
+
+    _FAILURE_KEY_CHARS = 200
+    """Failure-memory keys are truncated to this — the length the command
+    entries have always used. Lookups truncate identically, so a URL longer
+    than the limit still matches the entry it wrote."""
+
+    def _failure_memory_key(self, decision: Decision) -> str:
+        """The key a failed action is remembered under, or "" if untracked.
+
+        Only tools whose failure says something reusable are remembered: a
+        command that errored, and a page that would not load. A failed search
+        is deliberately absent — the answer there is a different query, which
+        the tool's own error already says, and blocking a query string would
+        punish rephrasing.
+        """
+        if decision.tool_name in ("shell", "execute_code"):
+            cmd = str(decision.tool_args.get("command", decision.tool_args.get("code", "")))
+            return cmd[: self._FAILURE_KEY_CHARS]
+        if decision.tool_name == "web_fetch":
+            url = str(decision.tool_args.get("url", ""))
+            return normalize_url(url)[: self._FAILURE_KEY_CHARS]
+        return ""
+
+    def _blocked_fetch(self, url: str) -> tuple[str, str, int] | None:
+        """The remembered failure currently blocking `url`, or None.
+
+        Reads the existing failed-action memory rather than a second store, so
+        the entry that warns the entity in its next perception summary is the
+        same one that refuses the re-fetch — the warning and the block cannot
+        drift apart. Consequence worth knowing: the block also ends when the
+        entry falls off the 10-entry memory, so `fetch_block_ticks` is a
+        ceiling on how long a page stays blocked, not a floor.
+        """
+        window = self._search_config.fetch_block_ticks
+        if window <= 0:
+            return None
+        key = normalize_url(url)[: self._FAILURE_KEY_CHARS]
+        if not key:
+            return None
+        for remembered, error, tick in reversed(self._failed_commands):
+            if remembered == key and (self._tick_number - tick) < window:
+                return (remembered, error, tick)
+        return None
+
+    async def _suppress_blocked_fetch(self, decision: Decision) -> str | None:
+        """Refuse a web_fetch of a page that recently failed.
+
+        Returns the action result to hand back in place of the fetch, or None
+        when the fetch may proceed. The suppression deliberately does NOT
+        record a new failure: refreshing the window every time the entity
+        reached for the page would make the first 403 permanent.
+        """
+        if decision.tool_name != "web_fetch":
+            return None
+        url = str(decision.tool_args.get("url", ""))
+        blocked = self._blocked_fetch(url)
+        if blocked is None:
+            return None
+
+        key, error, failed_tick = blocked
+        window = self._search_config.fetch_block_ticks
+        ticks_left = max(0, window - (self._tick_number - failed_tick))
+        outcome = (
+            f"Error: web_fetch was NOT attempted. You already tried {key} at "
+            f"tick {failed_tick} and it failed: {error}. That page stays "
+            f"blocked for {ticks_left} more tick(s). Fetch a DIFFERENT URL, "
+            f"or run web_search to find one that works."
+        )
+
+        # The tick's own bookkeeping still runs: this was a tool decision that
+        # produced an outcome, so it is not a message and not a silent WAIT.
+        # Drive satisfaction is skipped — but only because the tool never ran;
+        # `_satisfy_tool_drives` gives a failed result nothing either way.
+        self._last_tool_name = decision.tool_name
+        self._last_tool_success = False
+        self._consecutive_messages = 0
+
+        logger.info(
+            "[fetch_block] tick=%d url=%r blocked (failed at tick %d, %d tick(s) left): %s",
+            self._tick_number, key, failed_tick, ticks_left, error,
+        )
+        try:
+            await self._event_logger.log_tool_event(
+                "fetch_suppressed",
+                tool="web_fetch",
+                reason="url_recently_failed",
+                data={
+                    "url": url,
+                    "url_key": key,
+                    "suppressed_args": dict(decision.tool_args),
+                    "failed_at_tick": failed_tick,
+                    "tick_number": self._tick_number,
+                    "ticks_remaining": ticks_left,
+                    "block_ticks": window,
+                    "remembered_error": error,
+                    "goal_id": decision.goal_id,
+                    "parse_path": decision.parse_path,
+                },
+            )
+        except Exception:
+            logger.exception("[fetch_block] failed to log suppression event")
+
+        await self._event_bus.emit("consciousness.action", {
+            "tool": "web_fetch",
+            "success": False,
+            "suppressed": True,
+            "output": outcome[:200],
+        })
+        self._working_memory.add(
+            f"[Action] Skipped web_fetch: {outcome[:100]}",
+            item_type="action",
+            importance=0.5,
+        )
+        return outcome
 
     def _satisfy_tool_drives(self, tool_name: str, result: Any) -> None:
         """Satisfy drives based on tool result, with awareness of success/failure.
@@ -1778,7 +1920,17 @@ class ConsciousnessLoop:
         thought_text = self._current_thought.content if self._current_thought else ""
 
         def derive(tool_name: str) -> dict[str, Any] | None:
-            return self._goals.forced_action_args(tool_name, thought_text)
+            args = self._goals.forced_action_args(tool_name, thought_text)
+            # A forced action is still an action, so the breaker gets no
+            # exemption from the dead-URL block: a goal whose next_action
+            # points at a page that already 403'd would otherwise re-fetch it
+            # every time contemplation tripped the breaker. Returning None
+            # feeds the existing "skip tools whose args cannot be honestly
+            # derived" path, so the breaker simply picks a different tool.
+            if (args is not None and tool_name == "web_fetch"
+                    and self._blocked_fetch(str(args.get("url", ""))) is not None):
+                return None
+            return args
 
         # The forced action becomes the selected goal's top next_action.
         goal = self._goals.active_goal
@@ -1821,10 +1973,14 @@ class ConsciousnessLoop:
                 args = derive(t["name"])
                 if args is not None:
                     return t, args, reason
-        if available_tools:
-            args = derive(available_tools[0]["name"])
+        # Last resort: anything at all, journal included. This walks the whole
+        # list rather than only its first entry — with the first tool
+        # underivable (a blocked URL, a query with no source), stopping there
+        # gave up on a breakout the registry could still have supplied.
+        for t in available_tools:
+            args = derive(t["name"])
             if args is not None:
-                return available_tools[0], args, reason
+                return t, args, reason
         return None
 
     # ── Repeated Command Detection ────────────────────────────────────────

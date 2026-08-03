@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import io
 import contextlib
+import sys
 from typing import Any
 
 from prometheus.tools.base import BaseTool, ToolResult
@@ -30,6 +31,17 @@ class CodeExecutorTool(BaseTool):
     def __init__(self, timeout: float = 30.0, max_output_size: int = 5000) -> None:
         self._timeout = timeout
         self._max_output_size = max_output_size
+
+    @staticmethod
+    def _interpreter() -> str:
+        """The Python that runs the entity's code: this process's own.
+
+        Resolved per call rather than cached at construction so a test (or an
+        operator) can point it elsewhere by patching `sys.executable`, and so
+        a frozen/embedded interpreter with an empty `sys.executable` still
+        degrades to a name on PATH instead of trying to exec "".
+        """
+        return sys.executable or "python3"
 
     @property
     def name(self) -> str:
@@ -73,8 +85,14 @@ class CodeExecutorTool(BaseTool):
         full_code = self._PREAMBLE + code
 
         try:
+            # `sys.executable`, never a bare "python": Debian 12 ships no
+            # `python` on PATH, so the bare name raised FileNotFoundError on
+            # every execution attempt for a whole run — and the entity, unable
+            # to see why, narrated "execution restrictions" for 200+ ticks
+            # afterwards. The interpreter running the loop is the one
+            # interpreter guaranteed to exist.
             process = await asyncio.create_subprocess_exec(
-                "python", "-c", full_code,
+                self._interpreter(), "-c", full_code,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

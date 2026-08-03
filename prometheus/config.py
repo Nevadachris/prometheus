@@ -503,7 +503,7 @@ class LoggingConfig(BaseModel):
 
 
 class SearchConfig(BaseModel):
-    """Search provider configuration."""
+    """Search and page-fetch configuration."""
 
     provider: str = "brave"
     brave_api_key: str = ""
@@ -511,6 +511,21 @@ class SearchConfig(BaseModel):
     country: str = "us"
     search_lang: str = "en"
     fetch_max_chars: int = 4000
+
+    fetch_block_ticks: int = 100
+    """How long a URL that failed to fetch stays blocked, in ticks.
+
+    A failed `web_fetch` is remembered in the loop's existing failed-command
+    memory under its normalized URL, which both warns the entity in its next
+    perception summary and refuses a re-fetch of the same page for this many
+    ticks (the refusal is a `tool.fetch_suppressed` event, and the entity is
+    told why in the same words). Ticks rather than seconds because what is
+    being bounded is *retries* — at most one fetch happens per tick — and
+    because that is the clock the failure memory already keeps.
+
+    The block also ends early if the failure ages out of the 10-entry failure
+    memory, so this is a ceiling, not a guarantee. 0 disables blocking
+    entirely; failures are still recorded, so the warnings survive."""
 
 
 class VMConfig(BaseModel):

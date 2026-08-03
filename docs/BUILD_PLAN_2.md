@@ -123,7 +123,7 @@ pressure: your Phase A hardens them with tests.
 
 ## Build phases — in order; commit at least once per phase
 
-### Phase A — Harden the field fixes [STATUS: NOT STARTED]
+### Phase A — Harden the field fixes [STATUS: COMPLETE]
 
 - Verify the four field fixes above exist on main exactly once each (no
   parallel implementations surviving a merge). Add the tests they shipped
@@ -140,6 +140,27 @@ pressure: your Phase A hardens them with tests.
 
 **Done when:** suite green; a mocked run shows a 403'd URL not re-fetched
 within the block window; no bare "python" anywhere in tools/.
+
+**State delta:**
+- Audit: all four field fixes exist once each; fix (b) was applied to only two
+  of three search providers and the `ddgs` import was never matched by
+  `pyproject.toml` (declared `duckduckgo-search`, so a fresh clone's library
+  provider raised ImportError on every search). Both closed; the empty-search
+  contract is now one `web_search.no_results()` and the hint one
+  `FETCH_NEXT_HINT`.
+- `code_executor` spawns `sys.executable` via `_interpreter()`; an AST test
+  sweeps all of `tools/` for python-named spawn targets.
+- Failed `web_fetch`es enter `_failed_commands` keyed by
+  `web_fetch.normalize_url()`; `_suppress_blocked_fetch` refuses a re-fetch for
+  `search.fetch_block_ticks` (default 100, 0 disables) without spending rate
+  budget or re-recording the failure, tells the entity why, and emits
+  `tool.fetch_suppressed` (counted by `prometheus analyze`); the breaker is
+  refused too. Fixed in passing: uppercase-scheme URL mangling, the breaker's
+  one-tool last resort.
+- `LoopSnapshot.last_tool_name` persists the other half of the WHAT JUST
+  HAPPENED pair, which the block silently lost on every restart.
+- `tests/test_field_fixes.py` (61 tests, incl. a two-tick mocked run against a
+  real 403); suite is 925 green.
 
 ### Phase B — The directive channel (F1) [STATUS: NOT STARTED]
 
