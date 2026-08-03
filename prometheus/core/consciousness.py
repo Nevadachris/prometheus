@@ -29,6 +29,7 @@ from prometheus.core.emotions import (
     appraise_drives,
     appraise_action_outcome,
 )
+from prometheus.core.directives import DirectiveAssessment, DirectiveDetector
 from prometheus.core.goals import Goal, GoalSystem
 from prometheus.core.identity import Identity
 from prometheus.core.thought import ThoughtGenerator, Thought
@@ -193,7 +194,14 @@ class ConsciousnessLoop:
             llm=llm,
             event_logger=event_logger,
             event_bus=event_bus,
+            directives=config.directives,
         )
+
+        # The directive channel — the path from "the operator said so" to "the
+        # entity wants it". Classification runs on the foreground mind, because
+        # it decides what this tick's reply is answering.
+        self._directives_config = config.directives
+        self._directive_detector = DirectiveDetector(config.directives, llm=llm)
 
         # Background mind — dreams, semantic consolidation, identity
         # reflection and summarization on their own task and cadence. It runs
@@ -928,7 +936,12 @@ class ConsciousnessLoop:
             or perceptions.new_messages
             or perceptions.pending_tool_results
         )
+        directive_goals: list[Goal] = []
         if needs_thinking:
+            # Directives first: an instruction that becomes a goal in this tick
+            # is a candidate for this tick's selection, so the entity acts on
+            # what it was just told instead of finishing its previous thread.
+            directive_goals = await self._process_directives(perceptions)
             await self._update_goals(perceptions)
 
         # 4. REMEMBER
@@ -937,7 +950,9 @@ class ConsciousnessLoop:
         # 5. THINK (only if drives are active or messages arrived)
         thought = None
         if needs_thinking:
-            thought = await self._think(perceptions, relevant_memories)
+            thought = await self._think(
+                perceptions, relevant_memories, directive_goals,
+            )
             self._current_thought = thought
             self._working_memory.add(
                 thought.content[:200],
@@ -1158,6 +1173,124 @@ class ConsciousnessLoop:
                 )
                 self._emotions.appraise(appraisal)
 
+    # ── Directives (user instructions become goals) ───────────────────────
+
+    @property
+    def directive_detector(self) -> DirectiveDetector:
+        """The classifier that decides whether a message is an instruction."""
+        return self._directive_detector
+
+    async def _process_directives(self, perceptions: Perception) -> list[Goal]:
+        """Turn any user instruction in this tick's messages into goals.
+
+        Every user message the tick drained is assessed, in arrival order —
+        not just the one the reply answers. Two instructions landing inside one
+        cadence is ordinary at a 1–30s tick, and dropping the earlier one would
+        recreate the defect this channel exists to fix on exactly the messages
+        an operator sends when they are in a hurry. The duplicate guard is what
+        keeps "do X" followed by "actually do X differently" from becoming two
+        objects of wanting.
+
+        Failures are isolated: a classifier that raises must not be able to cost
+        the entity a tick, and the message is still answered as conversation.
+
+        Returns:
+            The goals created this tick, oldest instruction first.
+        """
+        if not self._directives_config.enabled or not perceptions.new_messages:
+            return []
+
+        created: list[Goal] = []
+        tools = [t["name"] for t in self._tools.list()]
+        for msg in perceptions.new_messages:
+            # Only what was said TO the entity can direct it. The same
+            # normalization the transcript uses, so an "entity"/"assistant" turn
+            # replayed into the queue can never become an instruction to itself.
+            if msg.get("role", "user") in ("assistant", "entity", "prometheus"):
+                continue
+            content = (msg.get("content") or "").strip()
+            if not content:
+                continue
+            try:
+                goal = await self._assess_one_message(content, tools)
+            except Exception:
+                logger.exception(
+                    "[directive] assessment failed; the message is still "
+                    "answered as conversation",
+                )
+                continue
+            if goal is not None:
+                created.append(goal)
+        return created
+
+    async def _assess_one_message(
+        self, content: str, tools: list[str],
+    ) -> Goal | None:
+        """Classify one message, spawn its goal if it is an instruction."""
+        assessment = await self._directive_detector.assess(
+            content, available_tools=tools,
+        )
+        min_confidence = self._directives_config.min_confidence
+
+        if not assessment.accepted(min_confidence):
+            await self._log_directive(
+                "declined", assessment,
+                outcome=(
+                    "below_confidence" if assessment.is_directive
+                    else "not_a_directive"
+                ),
+            )
+            return None
+
+        goal, outcome = await self._goals.spawn_directive_goal(
+            assessment, tick_number=self._tick_number, drives=self._drives,
+        )
+        await self._log_directive(
+            "detected", assessment, outcome=outcome,
+            goal_id=goal.id if goal else None,
+            goal_title=goal.title if goal else None,
+        )
+        return goal
+
+    async def _log_directive(
+        self,
+        subtype: str,
+        assessment: DirectiveAssessment,
+        outcome: str,
+        goal_id: str | None = None,
+        goal_title: str | None = None,
+    ) -> None:
+        """Record one classification. Never raises."""
+        logger.info(
+            "[directive] tick=%d verdict=%s path=%s confidence=%.2f outcome=%s "
+            "goal=%s message=%r",
+            self._tick_number, "directive" if assessment.is_directive else "conversation",
+            assessment.detection_path, assessment.confidence, outcome,
+            goal_id or "-", assessment.message[:80],
+        )
+        payload = {
+            "tick_number": self._tick_number,
+            "outcome": outcome,
+            "goal_id": goal_id,
+            "goal_title": goal_title,
+            "min_confidence": self._directives_config.min_confidence,
+            **assessment.audit_dict(),
+        }
+        try:
+            await self._event_logger.log_directive_event(
+                subtype, reason=assessment.detection_path, data=payload,
+            )
+            await self._event_bus.emit(f"directive.{subtype}", {
+                "tick_number": self._tick_number,
+                "outcome": outcome,
+                "goal_id": goal_id,
+                "goal_title": goal_title,
+                "detection_path": assessment.detection_path,
+                "confidence": assessment.confidence,
+            })
+        except Exception:
+            logger.exception("[directive] failed to emit directive.%s event", subtype)
+
     # ── Goals ─────────────────────────────────────────────────────────────
 
     @property
@@ -1267,6 +1400,7 @@ class ConsciousnessLoop:
         self,
         perceptions: Perception,
         memories: list[dict[str, Any]],
+        directive_goals: list[Goal] | None = None,
     ) -> Thought:
         """Generate internal monologue."""
         context = self._build_cognitive_context(memories)
@@ -1282,6 +1416,9 @@ class ConsciousnessLoop:
                 msg["content"],
                 conversation_history=self._history_for_prompt(),
                 max_history_turns=self._consciousness_config.chat_history_turns,
+                accepted_directives=[
+                    self._directive_ack(goal) for goal in (directive_goals or [])
+                ],
             )
             return thought
 
@@ -1314,6 +1451,20 @@ class ConsciousnessLoop:
             triggered_by=triggered_by,
         )
         return thought
+
+    @staticmethod
+    def _directive_ack(goal: Goal) -> dict[str, str]:
+        """What the reply must confirm about a goal the operator just created."""
+        first_step = (
+            goal.next_actions[0].description if goal.next_actions
+            else "work out the first concrete step"
+        )
+        return {
+            "id": goal.id,
+            "title": goal.title,
+            "next_action": first_step,
+            "status": goal.status,
+        }
 
     # ── Decide ────────────────────────────────────────────────────────────
 

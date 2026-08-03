@@ -378,6 +378,40 @@ here even though their slot is free, so frustration-pausing a goal cannot be
 undone by immediately respawning its twin. Set the threshold above 1.0 to
 disable the guard.
 
+### The directive channel — chat is a goal-creation surface
+
+`POST /api/chat` no longer only produces a reply. A message classified as an
+**instruction** becomes a goal with `origin="user_directive"`, which bypasses
+the novelty spawn gate, the spawn cooldown and `max_active_goals` — and, by
+default, review mode as well, on the reasoning that the operator asking IS the
+approval. The duplicate guard still applies.
+
+Two operational consequences:
+
+- **Whoever can reach the API can set the entity's agenda**, not just talk to
+  it. That is the same exposure the bind address already governs (§8, below):
+  loopback by default, and an SSH tunnel rather than an open port. It is now a
+  stronger reason, not a new one.
+- **Review mode alone no longer gates every goal.** If you want a human between
+  every instruction and every pursuit — for example when the chat surface is
+  reachable by someone other than you — set `directives.require_review: true`
+  alongside `goals.review_mode: true`, and directive goals start `pending` like
+  any other. Set `directives.enabled: false` to close the channel entirely;
+  chat then behaves exactly as it did before.
+
+Every message assessed is logged, whichever way it went:
+
+```bash
+tail -f logs/events.jsonl | jq -c 'select(.event_type|startswith("directive"))'
+prometheus analyze logs/events.jsonl | sed -n '/DIRECTIVES/,/^$/p'
+```
+
+`directive.detected` carries the verdict, the confidence, the detection path
+(`llm_structured` / `heuristic_fallback`) and what became of it —
+`goal_spawned` or `duplicate_suppressed`. `directive.declined` records the
+messages read as conversation, which is what makes "I told it to do X and
+nothing happened" answerable.
+
 ### API bind address — loopback by default
 
 **The Observer API has no authentication.** Whatever can reach the port can
@@ -455,6 +489,12 @@ The mitigations are the ones above, and they are mitigations, not a fix:
   read something" and "the entity now wants something". This is the strongest
   available control and it is off by default because it makes the entity
   dependent on an operator; turn it on for unattended runs you cannot watch.
+  Note the deliberate hole: directive goals are exempt from it unless
+  `directives.require_review: true` (§8). A fetched page cannot use that hole —
+  nothing but `POST /api/chat` and `enqueue_message` can put a message in the
+  queue, and the classifier only ever reads what was said *to* the entity, never
+  what it fetched, thought or said itself. The exposure the hole creates is the
+  API's, and the API's answer is the bind address.
 - **Egress logging and the rate limiter.** Injection that tries to *act* — mass
   fetching, exfiltration through `api_call`, repeated shell work — hits the
   60-actions-per-hour ceiling and shows up as a burst of `net_request` events
@@ -487,6 +527,9 @@ Before an unattended run:
 - [ ] `safety.rate_limit_enabled: true` and `max_actions_per_hour` is sane for
       the night (§8).
 - [ ] `goals.review_mode` deliberately set — on if nobody is watching (§8, §9).
+- [ ] `directives.*` deliberately set: the channel is on by default and directive
+      goals are review-exempt. Pair `require_review: true` with review mode, or
+      `enabled: false`, if instructions should not become goals unattended (§8).
 - [ ] `server.host` is loopback, or a single tailnet address behind the ACL —
       never `0.0.0.0`. The API is unauthenticated (§8).
 - [ ] `touch data/STOP` tested end to end: the loop halts, `GET /api/safety`

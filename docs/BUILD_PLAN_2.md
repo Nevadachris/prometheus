@@ -162,7 +162,7 @@ within the block window; no bare "python" anywhere in tools/.
 - `tests/test_field_fixes.py` (61 tests, incl. a two-tick mocked run against a
   real 403); suite is 925 green.
 
-### Phase B — The directive channel (F1) [STATUS: NOT STARTED]
+### Phase B — The directive channel (F1) [STATUS: COMPLETE]
 
 User chat messages can create goals.
 
@@ -186,6 +186,28 @@ via the chat path and asserts: a goal exists with origin=user_directive,
 it is selected on the next think-tick, and its top next_action derives
 from the directive. A conversational message ("how are you feeling?")
 spawns nothing.
+
+**State delta:**
+- `prometheus/core/directives.py`: `DirectiveDetector` classifies each user
+  message (LLM against `DIRECTIVE_SCHEMA` → narrow imperative/request-framing
+  heuristic), recording `detection_path` as this layer's `parse_path`; it
+  derives title, next_actions and completion criteria from the text and never
+  raises. Events `directive.detected` / `.declined` carry every verdict.
+- `GoalSystem.spawn_directive_goal` builds the goal (`GoalOrigin.USER_DIRECTIVE`,
+  criteria stored as open_questions): it bypasses the novelty gate, the spawn
+  cooldown and `max_active_goals`, keeps the duplicate guard, and is exempt from
+  review mode unless `directives.require_review`. `_directive_boost` (3.0,
+  decaying over 20 ticks of investment) is a new factor in `_score_goal` and a
+  new field on `GoalSelection`.
+- Loop: `_process_directives` runs before goal selection on message ticks, so a
+  new directive is selectable the same tick; the chat reply names every goal it
+  created (prompt block + deterministic fallback, recorded on
+  `Thought.directive_ack`).
+- New `directives` config block (documented in config.example.yaml),
+  `DirectiveStats` in `prometheus analyze`, `user_directive` badged in the
+  Observer's Goals panel, OPERATIONS.md §8/§9 on chat as a goal-creation surface.
+- `tests/test_directives.py` (81 tests, incl. the done-when integration test and
+  a directive goal driven to a real tool execution); suite is 1007 green.
 
 ### Phase C — Honest feedback (F3, F4) [STATUS: NOT STARTED]
 

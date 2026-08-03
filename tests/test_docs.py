@@ -272,3 +272,17 @@ class TestOperationsDoc:
         assert "goals.duplicate_similarity_threshold" in operations
         assert str(GoalsConfig().duplicate_similarity_threshold) in operations
         assert "goal.spawn_suppressed" in operations
+
+    def test_documents_chat_as_a_goal_creation_surface(self, operations: str) -> None:
+        """The directive channel changes who can set the entity's agenda.
+
+        An operator who reads OPERATIONS.md and configures everything it names
+        must not be surprised to find that `POST /api/chat` now creates goals,
+        or that review mode does not gate them by default.
+        """
+        assert "directives.require_review" in operations
+        assert "directives.enabled" in operations
+        assert "user_directive" in operations
+        assert "directive.detected" in operations
+        # The review-mode hole is stated where review mode is discussed.
+        assert "exempt" in operations.lower()

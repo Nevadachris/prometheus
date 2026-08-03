@@ -189,6 +189,7 @@ class PromptBuilder:
         user_message: str,
         conversation_history: list[dict[str, str]] | None = None,
         max_history_turns: int | None = None,
+        accepted_directives: list[dict[str, str]] | None = None,
     ) -> list[Message]:
         """Build messages for responding to a human chat message.
 
@@ -203,6 +204,9 @@ class PromptBuilder:
             max_history_turns: Optional cap applied here as well, for callers
                 that hand over an untrimmed transcript. None uses every turn
                 given — no silent truncation of a history someone meant to send.
+            accepted_directives: Goals this message created (`title`,
+                `next_action`, `status`), so the reply can confirm by name what
+                the entity has committed to.
 
         Returns:
             List of messages for the LLM call.
@@ -231,6 +235,7 @@ class PromptBuilder:
             content=(
                 f"[Current mood: {mood}]\n\n"
                 f"{user_message}\n\n"
+                f"{self._build_directive_instruction(accepted_directives)}"
                 f"IMPORTANT: You CANNOT use tools in your chat responses. "
                 f"Tool calls written as text (XML tags, JSON, etc.) do NOTHING.\n"
                 f"Do NOT write <tool_use>, <shell>, <name>shell</name>, or any XML/JSON tool syntax.\n"
@@ -277,6 +282,40 @@ class PromptBuilder:
             Message(role=MessageRole.SYSTEM, content=system),
             Message(role=MessageRole.USER, content=user_content),
         ]
+
+    def _build_directive_instruction(
+        self, directives: list[dict[str, str]] | None,
+    ) -> str:
+        """Tell the entity what it just committed to, and to say so.
+
+        This block appears only when the message being answered actually became
+        a goal, so an ordinary conversation is unchanged. The instruction not to
+        claim it is starting "right now" is deliberate: F1's transcript is an
+        entity announcing imminent execution on a tick that then did something
+        else, and the honest sentence is that the work begins on the next cycle.
+        """
+        if not directives:
+            return ""
+
+        lines = [
+            "YOU HAVE ACCEPTED AN INSTRUCTION.",
+            "That message is not just conversation — it has become a goal you "
+            "will pursue on your next cognitive cycles:",
+        ]
+        for entry in directives:
+            title = entry.get("title", "")
+            step = entry.get("next_action", "")
+            status = entry.get("status", "")
+            line = f'  - "{title}" — first step: {step}'
+            if status == "pending":
+                line += " (waiting for operator approval before you start)"
+            lines.append(line)
+        lines.append(
+            "In your reply: acknowledge the goal BY ITS TITLE, in quotes, and "
+            "say what you will do first. Do not claim you are executing it "
+            "right now — you act on your next cycle, not inside this reply.",
+        )
+        return "\n".join(lines) + "\n\n"
 
     def _build_goal_focus_instruction(self, goal: dict[str, Any] | None) -> str:
         """Decision-prompt instruction keeping actions pointed at the goal.
