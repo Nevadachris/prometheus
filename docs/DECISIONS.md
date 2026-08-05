@@ -2312,3 +2312,64 @@ config does not have, the status table is asserted to name one artifact from
 every Build Plan 2 phase, and OPERATIONS.md's watchdog script is asserted not to
 contain the pre-rotation filename while the *prose* around it is asserted to —
 because the hazard has to be explained exactly where the fix is shown.
+
+---
+
+## Publish plan — landing the public artifacts
+
+Executed as a single session against `PUBLISH_PLAN.md`. The artifacts (README,
+observation paper 001, CI workflow) were operator-authored; the calls below are
+about landing them, not writing them.
+
+### The paper landed before the README, despite the plan's phase order
+
+The plan orders README (Phase 2) before paper (Phase 3), but the new README
+links to `docs/observations/2026-08-say-do-gap.md` — committing the README
+first would have broken `test_links_resolve` at its own commit. "Tests green
+at every commit" is the binding norm and the phase ordering is work
+organization, so the paper and its index entry were committed first. The same
+reasoning put the data moves (Phase 1) before both, since the paper's
+`data/…` citations and appendix depend on them.
+
+### The pending screenshot is an explicit allowlist, not a weakened link check
+
+`docs/images/observer-directive.png` is referenced by the README but supplied
+by the operator after this session. Rather than exempting missing images in
+general — which would let any future broken image ship — `test_docs.py` carries
+a `PENDING_OPERATOR_ASSETS` set naming exactly this file, with the instruction
+to delete the entry once the file is committed. Every other link is enforced.
+The alternative (skip the reference, add the image later) was forbidden by the
+plan, and fabricating a stand-in image was never on the table.
+
+### The tests badge asserts `>=`, and the tool count is an AST count
+
+Per the plan, the badge's 1296 is asserted as a floor against a real
+`pytest --collect-only` run, so added tests never rot the badge while an
+inflated badge still fails; the prose counts are asserted equal to the badge so
+the README cannot disagree with itself. The README's "7 tools" is checked
+against the registrations in `_startup` that are not nested under an `if` —
+shell is conditional on `vm.enabled`, so seven is the number every deployment
+gets. An AST walk rather than a regex, because indentation is not a contract.
+
+### The three v1-era plots were deleted, and the reference test inverted
+
+The plan permitted deletion if nothing references them. After the README
+replacement and test update, the only remaining mention is this file's own
+Phase 6 entry — a decision log's history describes what was true then and is
+not a live reference. Two of the three were drawn sinusoids over made-up time
+axes; keeping them in a repo whose headline discipline is "measurement versus
+mechanism" cost more than their archival value. The old
+kept-and-referenced test became its inversion: every file that exists under
+`docs/images/` must be referenced by the README, so stale images can no longer
+accumulate silently.
+
+### The data directory needed its own negation, not just the `*.jsonl` one
+
+`.gitignore` ignores `data/` anywhere in the tree, which would have excluded
+`docs/observations/data/` wholesale — and git cannot re-include a file whose
+parent directory is excluded, so the plan's `!docs/observations/data/*.jsonl`
+alone would have been dead. The negation pair re-includes the directory first,
+then its jsonl files. No raw `run-*events*.jsonl` files existed in the repo to
+move; the negation is in place so the operator's later drop is not silently
+ignored, and the absence is flagged in the publish TODO rather than papered
+over.
