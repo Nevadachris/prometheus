@@ -1,0 +1,116 @@
+══════════════════════════════════════════════════════════════════════════════
+PROMETHEUS RUN ANALYSIS — logs/events-20260805T170313Z.jsonl
+══════════════════════════════════════════════════════════════════════════════
+events           74 across 18 types
+started          2026-08-05T17:03:13+00:00
+ended            2026-08-05T17:48:52+00:00
+duration         45.6m (2738s)
+ticks            19 (#1–#23), 152.12s/tick
+entities         default
+
+DECISIONS
+────────────
+total            12
+FORCED-ACTION RATE   8.33%  (1/12 circuit_breaker_forced)
+structured           66.67%  (8 model-chosen)
+hardcoded pathways   2  (mechanism-verified, not behavioral — see docs/observations/)
+arg-downgraded       1  (chose a tool, the call was refused for unusable args)
+    downgraded by tool:
+    execute_code                     1
+ticks with no decision 7
+  by parse_path:
+    structured                       8  (66.7%)
+    circuit_breaker_forced           1  (8.3%)
+    chat_response                    1  (8.3%)
+    fallback_freeform+arg_downgrade_wait     1  (8.3%)
+    fallback_freeform                1  (8.3%)
+  by action:
+    tool_use                         9  (75.0%)
+    wait                             2  (16.7%)
+    message                          1  (8.3%)
+  by trigger:
+    idle                            12
+    drive                            6
+    message                          1
+
+GOALS
+────────────
+goal-tagged      83.3% (10 tagged / 2 untagged)
+distinct goals   1
+spawned 1 · suppressed 1 · selected 1 · progress 7
+  spawn origin:
+    user_directive                   1
+
+DIRECTIVES (what the operator asked for)
+────────────────────────────────────────
+detected 1 · declined 0 · goals spawned 1 · duplicates suppressed 0
+  detection path:
+    llm_structured                   1
+  outcome:
+    goal_spawned                     1
+
+DRIVES (wall-clock)
+───────────────────
+  autonomy     ▂▂▂▂▂▂▂▂▃▃▄▆▆▆▆▆▆▆▆  mean 0.41  min 0.10  max 0.72  end 0.72  crossings 1 above≥0.60 26.7m (1601s)
+  competence   ▂▂▂▂▂▂▃▃▃▄▄▅▃▄▅▅▃▄▃  mean 0.33  min 0.10  max 0.58  end 0.34  crossings 4 above≥0.50 13.1m (787s)
+  curiosity    ▃▄▄▄▅▅▆▆▅▅▆▆▅▆▇▇▅▆▅  mean 0.61  min 0.30  max 0.86  end 0.56  crossings 4 above≥0.70 21.5m (1291s)
+  expression   ▂▃▃▃▃▃▃▃▄▃▃▅▇████▆▆  mean 0.52  min 0.20  max 0.95  end 0.70  crossings 1 above≥0.60 19.7m (1185s)
+  novelty      ▄▄▄▄▅▅▅▅▃▃▄▄█████▆▄  mean 0.59  min 0.26  max 0.95  end 0.40  crossings 4 above≥0.65 16.7m (1005s)
+  rest         ▁▁▁▁▁▂▂▂▂▃▄▅█████▇▇  mean 0.44  min 0.00  max 0.95  end 0.83  crossings 2 above≥0.80 16.7m (1005s)
+  social       ▂▃▃▃▃▃▃▃▃▂▃▄▆▆▆▆▆▆▆  mean 0.45  min 0.20  max 0.78  end 0.78  crossings 1 above≥0.60 19.7m (1185s)
+
+MOOD (continuous — labels are threshold cuts, not measurements)
+───────────────────────────────────────────────────────────────
+  valence    mean +0.130  median +0.112  sd 0.069  range [+0.00, +0.24]  p10 +0.02  p90 +0.21
+  arousal    mean +0.410  median +0.443  sd 0.096  range [+0.29, +0.55]  p10 +0.30  p90 +0.52
+  dominance  mean +0.516  median +0.500  sd 0.056  range [+0.42, +0.60]  p10 +0.42  p90 +0.60
+  discrete   stability 0.96  curiosity_affect 0.16  momentum 0.13  contentment 0.07
+  mood labels:
+    contemplative                    8  (42.1%)
+    neutral                          4  (21.1%)
+    contemplative, feeling curious and creative     2  (10.5%)
+    energized, feeling curious and creative     2  (10.5%)
+    energized, feeling curious       1  (5.3%)
+    contemplative, feeling curious     1  (5.3%)
+    contemplative, feeling content     1  (5.3%)
+
+TOOLS
+────────────
+uses             9  (11.8/hour)
+failure rate     33.3%  (3 failed / 6 succeeded)
+  read_file           4 uses    3 failed  (75%)
+  execute_code        3 uses    0 failed  (0%)
+  web_search          1 uses    0 failed  (0%)
+  journal             1 uses    0 failed  (0%)
+outbound requests 1
+  duckduckgo.com                   1
+
+BACKGROUND MIND
+───────────────
+cycles 8 · dreams 4 · consolidations 2 · summaries 0 · identity reflections 0
+knowledge graph  +110 concepts, +0 relations
+episodes compressed 0
+identity mutations 0
+  dream origin:
+    concatenation_fallback           3
+    llm_composed                     1
+  consolidation origin:
+    frequency_fallback               2
+  phase failures:
+    identity_reflection              1
+
+CONTINUITY
+────────────
+boots 1 (0 resumed from a snapshot) · 1 process(es) wrote these logs
+snapshots 4 (0 failed) · restores 0 (0 failed)
+  snapshot reason:
+    risky_op                         3
+    interval                         1
+  fresh start:
+    no_snapshot                      1
+
+SAFETY & ENDPOINTS
+──────────────────
+rate-limit events 0 · kill-file events 0
+llm health ok 2 / failed 0 · prewarm ok 2 / failed 0
+
