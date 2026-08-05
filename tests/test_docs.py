@@ -33,9 +33,7 @@ IMAGES = REPO / "docs" / "images"
 # Assets the README references that the operator drops in just before the
 # repository goes public. Remove an entry once the file is committed; the
 # link check enforces existence for everything not listed here.
-PENDING_OPERATOR_ASSETS = {
-    "docs/images/observer-directive.png",
-}
+PENDING_OPERATOR_ASSETS: set[str] = set()
 
 # Papers are supplied by the operator, measured from real runs; nothing in
 # docs/observations may be invented. A new paper must be added here
