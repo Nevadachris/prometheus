@@ -18,8 +18,18 @@ from prometheus.llm import create_provider
 
 REPO = Path(__file__).resolve().parent.parent
 README = REPO / "README.md"
-OBSERVATIONS = REPO / "docs" / "observations" / "README.md"
+OBSERVATIONS_DIR = REPO / "docs" / "observations"
+OBSERVATIONS = OBSERVATIONS_DIR / "README.md"
+DATA = OBSERVATIONS_DIR / "data"
+PAPER = OBSERVATIONS_DIR / "2026-08-say-do-gap.md"
 OPERATIONS = REPO / "docs" / "OPERATIONS.md"
+
+# Papers are supplied by the operator, measured from real runs; nothing in
+# docs/observations may be invented. A new paper must be added here
+# deliberately, alongside its listing in the observations README.
+OPERATOR_SUPPLIED_PAPERS = {
+    "2026-08-say-do-gap.md",
+}
 
 # Paths the README names that are created at runtime, not committed.
 RUNTIME_PATHS = {
@@ -42,6 +52,11 @@ def observations() -> str:
 @pytest.fixture(scope="module")
 def operations() -> str:
     return OPERATIONS.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def paper() -> str:
+    return PAPER.read_text(encoding="utf-8")
 
 
 class TestRepoHygiene:
@@ -225,14 +240,47 @@ class TestReadmeAccuracy:
 class TestObservationsFramework:
     """docs/observations/README.md is a specification, not a summary."""
 
-    def test_exists_and_is_the_only_file(self) -> None:
+    def test_papers_are_operator_supplied(self) -> None:
+        """Nothing under docs/observations may be invented: only the spec
+        README and the papers the operator supplied belong here."""
         assert OBSERVATIONS.exists()
-        # Papers are supplied by the operator; nothing here may be invented.
+        allowed = {"README.md"} | OPERATOR_SUPPLIED_PAPERS
         others = [
-            p for p in OBSERVATIONS.parent.iterdir()
-            if p.name != "README.md" and p.is_file()
+            p for p in OBSERVATIONS_DIR.iterdir()
+            if p.is_file() and p.name not in allowed
         ]
         assert others == [], f"unexpected files under docs/observations: {others}"
+
+    def test_every_supplied_paper_is_listed(self, observations: str) -> None:
+        for name in OPERATOR_SUPPLIED_PAPERS:
+            assert (OBSERVATIONS_DIR / name).exists()
+            assert name in observations, f"observations index omits {name}"
+
+    def test_paper_links_resolve(self, paper: str) -> None:
+        for target in re.findall(r"\]\(([^)#][^)]*)\)", paper):
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            assert (PAPER.parent / target).exists(), (
+                f"paper links to missing {target}"
+            )
+
+    def test_paper_cites_the_project_methodology(self, paper: str) -> None:
+        """The paper must carry the framework's own evidence discipline."""
+        assert "mechanism-verified" in paper
+        assert "behavioral" in paper
+        assert "version confound" in paper.lower()
+
+    def test_the_archived_data_is_present(self) -> None:
+        """The analyzer reports and the verification artifact the paper and
+        README cite must be committed."""
+        for name in (
+            "baseline-001-analysis.txt",
+            "run-002-analysis.txt",
+            "run-002-full-analysis.txt",
+            "run-004-analysis.txt",
+            "run-004-artifact-hn-top20.csv",
+        ):
+            assert (DATA / name).exists(), f"missing archived data file {name}"
 
     def test_defines_the_epistemic_taxonomy(self, observations: str) -> None:
         for status in ("mechanism-verified", "behavioral", "artifact-corrected"):

@@ -7,11 +7,26 @@ the operator, from measurements taken during the v1 architecture's live runs.
 
 **Nothing in this directory may be invented.** No numbers, no findings, no
 "representative" examples, no reconstructed plots. A paper appears here when
-the operator supplies it, measured from a real run's logs. Until then this
-README is the only file here, and it is a specification, not a summary: it
-defines the header every paper must carry, the epistemic status every finding
-must be labelled with, and the three artifact checks a paper must survive
-before it belongs in this directory.
+the operator supplies it, measured from a real run's logs. Beyond the papers
+listed below, this README is the only file here, and it is a specification,
+not a summary: it defines the header every paper must carry, the epistemic
+status every finding must be labelled with, and the three artifact checks a
+paper must survive before it belongs in this directory.
+
+---
+
+## Papers
+
+- **001 — [The Say–Do Gap: an autonomous entity that described work instead
+  of doing it](2026-08-say-do-gap.md)** (August 2026). Instrumented runs
+  001–004 of the post-build-plan architecture (commits `4742c32` → `c6e268b`):
+  the entity satisfied its drives by describing work rather than doing it;
+  the three-cause diagnosis, the Build Plan 2 fix, and the live verification.
+
+The archived analyzer reports, raw event logs and verification artifacts the
+papers cite live in [`data/`](data/). The five v1 writeups named above are
+still pending; paper 001 documents the later, instrumented architecture and
+follows the same evidence discipline.
 
 ---
 
