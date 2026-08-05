@@ -1,15 +1,20 @@
-"""Tests that keep the documentation honest (Phase 6).
+"""Tests that keep the documentation honest (Phase 6, revised at publish).
 
 The phase's criterion is that "a technical reader who greps the code finds the
 README accurate". Prose cannot be fully tested, but the parts that go stale
-silently can be: paths that no longer exist, a provider or tool list that
-drifted from the registry, an overclaim creeping back, and the observation
-framework losing the taxonomy it exists to define.
+silently can be: paths that no longer exist, counts that drifted from the
+registries, an overclaim creeping back, and the observation framework losing
+the taxonomy it exists to define. The publish pass replaced the README with
+the public-facing version; these tests pin the claims that README actually
+makes. The banned-overclaims list may grow but never shrink.
 """
 
 from __future__ import annotations
 
+import ast
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,19 +28,20 @@ OBSERVATIONS = OBSERVATIONS_DIR / "README.md"
 DATA = OBSERVATIONS_DIR / "data"
 PAPER = OBSERVATIONS_DIR / "2026-08-say-do-gap.md"
 OPERATIONS = REPO / "docs" / "OPERATIONS.md"
+IMAGES = REPO / "docs" / "images"
+
+# Assets the README references that the operator drops in just before the
+# repository goes public. Remove an entry once the file is committed; the
+# link check enforces existence for everything not listed here.
+PENDING_OPERATOR_ASSETS = {
+    "docs/images/observer-directive.png",
+}
 
 # Papers are supplied by the operator, measured from real runs; nothing in
 # docs/observations may be invented. A new paper must be added here
 # deliberately, alongside its listing in the observations README.
 OPERATOR_SUPPLIED_PAPERS = {
     "2026-08-say-do-gap.md",
-}
-
-# Paths the README names that are created at runtime, not committed.
-RUNTIME_PATHS = {
-    "logs/events.jsonl", "data/self_state.json", "data/goals.db", "data/STOP",
-    "config.yaml", "data/semantic.db", "data/chroma",
-    "logs/events-<UTC boot stamp>.jsonl",
 }
 
 
@@ -60,7 +66,7 @@ def paper() -> str:
 
 
 class TestRepoHygiene:
-    """The one permitted deletion, and where the images went."""
+    """What may not ship at the repo root, and where the run data went."""
 
     def test_project_spec_is_gone(self) -> None:
         """It was a byte-identical duplicate of the README."""
@@ -69,14 +75,34 @@ class TestRepoHygiene:
     def test_no_stray_pngs_at_the_repo_root(self) -> None:
         assert list(REPO.glob("*.png")) == []
 
-    def test_run_images_are_kept_and_referenced(self, readme: str) -> None:
+    def test_no_raw_memory_stores(self) -> None:
+        """Chroma binaries and self-state snapshots are run data, not source."""
+        assert list(REPO.glob("data.bak-*")) == []
+
+    def test_no_run_artifacts_at_the_repo_root(self) -> None:
+        """Analysis reports and verification artifacts live under
+        docs/observations/data/, not at the root."""
+        assert list(REPO.glob("*-analysis.txt")) == []
+        assert list(REPO.glob("*.csv")) == []
+        assert list(REPO.glob("*.jsonl")) == []
+
+    def test_stale_illustrations_are_gone(self) -> None:
+        """The three v1-era plots predated the current architecture; two were
+        drawn sinusoids, not measurements. Nothing references them."""
         for name in (
             "drive_state_analysis.png",
             "tension_dance.png",
             "convergence_visualization.png",
         ):
-            assert (REPO / "docs" / "images" / name).exists()
-            assert name in readme
+            assert not (IMAGES / name).exists()
+
+    def test_every_committed_image_is_referenced(self, readme: str) -> None:
+        """docs/images may not accumulate images the README doesn't show."""
+        if not IMAGES.exists():
+            return
+        for image in IMAGES.iterdir():
+            if image.is_file():
+                assert image.name in readme, f"unreferenced image {image.name}"
 
 
 class TestReadmeAccuracy:
@@ -86,75 +112,79 @@ class TestReadmeAccuracy:
         for target in re.findall(r"\]\(([^)#][^)]*)\)", readme):
             if target.startswith(("http://", "https://", "mailto:")):
                 continue
+            if target in PENDING_OPERATOR_ASSETS:
+                continue
             assert (REPO / target).exists(), f"README links to missing {target}"
 
-    def test_status_table_paths_exist(self, readme: str) -> None:
-        """Every path in the implementation-status table's 'Where' column."""
-        rows = [
-            line for line in readme.splitlines()
-            if line.startswith("|") and line.count("|") >= 4
-        ]
-        assert rows, "the implementation-status table has gone missing"
+    def test_the_test_count_badge_is_not_inflated(self, readme: str) -> None:
+        """The badge says how many tests there are; collection must agree.
 
-        checked = 0
-        for row in rows:
-            where = row.rsplit("|", 2)[-2]
-            for token in re.findall(r"`([^`]+)`", where):
-                if token == "—" or token in RUNTIME_PATHS:
-                    continue
-                if not re.search(r"\.(py|md|yaml)$|/$", token):
-                    continue
-                candidates = [REPO / token, REPO / "prometheus" / token]
-                assert any(c.exists() for c in candidates), (
-                    f"status table cites missing path {token}"
-                )
-                checked += 1
-        assert checked > 10, "the status table stopped citing code paths"
+        Asserted as >= so the badge doesn't rot with every added test — it
+        may only understate, never overstate.
+        """
+        badge = re.search(r"badge/tests-(\d+)-", readme)
+        assert badge, "the tests badge has gone missing"
+        claimed = int(badge.group(1))
+        # The prose count must agree with the badge.
+        assert f"{claimed:,}" in readme
 
-    def test_provider_list_matches_the_factory(self, readme: str) -> None:
-        """The README lists exactly the providers the factory can build."""
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q",
+             str(REPO / "tests")],
+            capture_output=True, text=True, cwd=REPO, timeout=600,
+        )
+        collected = re.search(r"(\d+) tests collected", result.stdout)
+        assert collected, f"could not count tests: {result.stdout[-500:]}"
+        assert int(collected.group(1)) >= claimed, (
+            f"badge claims {claimed} tests but only "
+            f"{collected.group(1)} collect"
+        )
+
+    def test_the_recommended_provider_is_buildable(self, readme: str) -> None:
+        """The README recommends vLLM and requires two resolvable endpoints."""
         from prometheus.config import LLMConfig
 
-        supported = set()
-        for name in ("anthropic", "openai", "openrouter", "ollama", "vllm"):
-            try:
-                create_provider(LLMConfig(provider=name, model="m"))
-            except Exception as exc:  # noqa: BLE001 — construction may need a key
-                if "Unknown LLM provider" in str(exc):
-                    continue
-            supported.add(name)
+        assert "vLLM" in readme
+        try:
+            create_provider(LLMConfig(provider="vllm", model="m"))
+        except Exception as exc:  # noqa: BLE001 — construction may need a key
+            assert "Unknown LLM provider" not in str(exc)
 
-        line = next(
-            line for line in readme.splitlines()
-            if "LLM providers" in line and "|" in line
-        )
-        for name in supported:
-            assert name in line, f"README's provider list omits {name}"
+        # "Two LLM endpoints ... resolved independently" is a config claim.
+        assert callable(LLMConfig(provider="vllm", model="m").resolve_primary)
+        assert callable(LLMConfig(provider="vllm", model="m").resolve_background)
 
-    def test_tool_list_matches_the_registered_tools(self, readme: str) -> None:
-        """Every tool the server registers is named in the README's table."""
-        server_source = (REPO / "prometheus" / "api" / "server.py").read_text()
-        registered = set(re.findall(r"tool_registry\.register\((\w+)\(", server_source))
-        assert registered, "no tools are registered in _startup"
+    def test_the_tool_count_matches_the_registry(self, readme: str) -> None:
+        """The architecture diagram counts the tools every deployment gets.
 
-        tool_names = {
-            "WebSearchTool": "web_search",
-            "WebFetchTool": "web_fetch",
-            "FileReadTool": "read_file",
-            "FileWriteTool": "write_file",
-            "CodeExecutorTool": "execute_code",
-            "JournalTool": "journal",
-            "APICallerTool": "api_call",
-            "ShellTool": "shell",
+        Shell is registered only when `vm.enabled` is set, so it is not in
+        the count; the AST walk keeps this from silently drifting when a
+        tool is added or made conditional.
+        """
+        source = (REPO / "prometheus" / "api" / "server.py").read_text()
+        tree = ast.parse(source)
+        registrations = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "register"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "tool_registry"
+        ]
+        assert registrations, "no tools are registered in _startup"
+        conditional_ids = {
+            id(node)
+            for branch in ast.walk(tree) if isinstance(branch, ast.If)
+            for node in ast.walk(branch) if isinstance(node, ast.Call)
         }
-        line = next(
-            line for line in readme.splitlines()
-            if line.startswith("| Tools")
+        unconditional = [r for r in registrations if id(r) not in conditional_ids]
+
+        claim = re.search(r"(\d+) tools", readme)
+        assert claim, "the README no longer counts its tools"
+        assert int(claim.group(1)) == len(unconditional), (
+            f"README claims {claim.group(1)} tools; "
+            f"{len(unconditional)} register unconditionally"
         )
-        for cls in registered:
-            name = tool_names.get(cls)
-            assert name, f"unknown tool class {cls} — update this test"
-            assert name in line, f"README's tool list omits {name}"
 
     def test_overclaims_are_gone(self, readme: str) -> None:
         """Phase 6 replaced the consciousness claims with honest language."""
@@ -183,25 +213,9 @@ class TestReadmeAccuracy:
         assert "conscious" not in prompt
         assert "autonomous digital entity" in prompt
 
-    def test_dead_wiring_is_declared(self, readme: str) -> None:
-        """Subsystems that exist but are not connected must say so."""
-        assert "procedural.py" in readme
-        assert "Not wired" in readme
-        assert "base_tick_rate" in readme
-        assert "Not built" in readme
-
-    def test_the_four_signatures_are_the_frame(self, readme: str) -> None:
-        for heading in (
-            "Self-referential awareness",
-            "Temporal continuity",
-            "Valenced experience",
-            "Intentionality",
-        ):
-            assert heading in readme
-
     def test_headline_kpi_is_named(self, readme: str) -> None:
         assert "forced-action rate" in readme.lower()
-        assert "circuit_breaker_forced" in readme
+        assert "parse_path" in readme
 
     def test_no_uncommanded_cli_is_advertised(self, readme: str) -> None:
         """`prometheus install-tool` never existed; it must not be advertised."""
@@ -215,26 +229,68 @@ class TestReadmeAccuracy:
         from prometheus.config import LoggingConfig
 
         assert LoggingConfig().rotate_per_boot is True
-        section = readme.split("## Analysing a run", 1)[1].split("\n## ", 1)[0]
-        assert "boot" in section.lower()
-        assert "events-" in section, "the rotated filename shape is not shown"
+        assert "rotated per boot" in readme
+        assert "events-" in readme, "the rotated filename shape is not shown"
         # …and the analyzer really does take more than one file.
         from prometheus.analysis import analyze_files, resolve_log_paths
 
         assert callable(analyze_files) and callable(resolve_log_paths)
 
-    def test_the_status_table_covers_this_build_plans_work(self, readme: str) -> None:
-        """Every Build Plan 2 phase left something the table has to name."""
-        table = readme.split("## Implementation status", 1)[1].split("\n## ", 1)[0]
-        for claim in (
-            "core/directives.py",      # B — the directive channel
-            "core/decision.py",        # C — honest feedback
-            "core/execution.py",       # D — doing vs. describing
-            "core/similarity.py",      # E — one Jaccard
-            "memory/onnx_threads.py",  # F — quiet embeddings in containers
+    def test_repository_map_paths_exist(self, readme: str) -> None:
+        """Every path the repository map names must exist."""
+        section = readme.split("## Repository map", 1)[1]
+        block = section.split("```", 2)[1]
+        checked = 0
+        for line in block.splitlines():
+            tokens = line.split()
+            if not tokens:
+                continue
+            token = tokens[0]
+            if not re.fullmatch(r"[\w./-]+(/|\.py)", token):
+                continue
+            assert (REPO / token).exists(), f"repository map cites missing {token}"
+            checked += 1
+        assert checked >= 8, "the repository map stopped citing paths"
+
+    def test_the_status_table_stays_honest(self, readme: str) -> None:
+        """The Honest status table's admissions are load-bearing: the known
+        open issue stays declared until a phase actually fixes it, and the
+        subsystems the table claims exist must map to files."""
+        table = readme.split("## Honest status", 1)[1].split("\n## ", 1)[0]
+        assert "Known open issues" in table
+        assert "execute_code" in table and "cwd" in table, (
+            "the executor-cwd issue is no longer declared — if it was fixed, "
+            "update the table and this test together"
+        )
+        for path in (
+            "prometheus/core/directives.py",   # directive channel
+            "prometheus/core/execution.py",    # doing-vs-describing gate
+            "prometheus/core/safety.py",       # rate limiter, kill file
+            "prometheus/core/goals.py",        # goal layer
+            "prometheus/analysis.py",          # the statistics engine
         ):
-            assert claim in table, f"the status table omits {claim}"
-        assert "one file per boot" in table.lower()
+            assert (REPO / path).exists(), f"status table subsystem lost {path}"
+
+    def test_run_metrics_match_the_archived_reports(self, readme: str) -> None:
+        """Every number in the measured-runs table must appear in the
+        analyzer report it cites — the README may not drift from the data."""
+        expectations = {
+            "baseline-001-analysis.txt": ("1.30%", "74.0", "66.2%"),
+            "run-002-analysis.txt": ("0.84%", "82.4", "78.1%"),
+            "run-004-analysis.txt": ("8.33%", "66.7", "83.3%", "user_directive"),
+        }
+        for filename, numbers in expectations.items():
+            report = (DATA / filename).read_text(encoding="utf-8")
+            for number in numbers:
+                assert number in readme, f"README dropped {number} ({filename})"
+                assert number in report, (
+                    f"README quotes {number} but {filename} does not contain it"
+                )
+
+    def test_the_finding_paper_is_linked(self, readme: str) -> None:
+        """The say–do-gap paper is the README's central citation."""
+        assert "docs/observations/2026-08-say-do-gap.md" in readme
+        assert PAPER.exists()
 
 
 class TestObservationsFramework:
@@ -243,7 +299,6 @@ class TestObservationsFramework:
     def test_papers_are_operator_supplied(self) -> None:
         """Nothing under docs/observations may be invented: only the spec
         README and the papers the operator supplied belong here."""
-        assert OBSERVATIONS.exists()
         allowed = {"README.md"} | OPERATOR_SUPPLIED_PAPERS
         others = [
             p for p in OBSERVATIONS_DIR.iterdir()
@@ -255,32 +310,6 @@ class TestObservationsFramework:
         for name in OPERATOR_SUPPLIED_PAPERS:
             assert (OBSERVATIONS_DIR / name).exists()
             assert name in observations, f"observations index omits {name}"
-
-    def test_paper_links_resolve(self, paper: str) -> None:
-        for target in re.findall(r"\]\(([^)#][^)]*)\)", paper):
-            if target.startswith(("http://", "https://", "mailto:")):
-                continue
-            assert (PAPER.parent / target).exists(), (
-                f"paper links to missing {target}"
-            )
-
-    def test_paper_cites_the_project_methodology(self, paper: str) -> None:
-        """The paper must carry the framework's own evidence discipline."""
-        assert "mechanism-verified" in paper
-        assert "behavioral" in paper
-        assert "version confound" in paper.lower()
-
-    def test_the_archived_data_is_present(self) -> None:
-        """The analyzer reports and the verification artifact the paper and
-        README cite must be committed."""
-        for name in (
-            "baseline-001-analysis.txt",
-            "run-002-analysis.txt",
-            "run-002-full-analysis.txt",
-            "run-004-analysis.txt",
-            "run-004-artifact-hn-top20.csv",
-        ):
-            assert (DATA / name).exists(), f"missing archived data file {name}"
 
     def test_defines_the_epistemic_taxonomy(self, observations: str) -> None:
         for status in ("mechanism-verified", "behavioral", "artifact-corrected"):
@@ -309,6 +338,32 @@ class TestObservationsFramework:
     def test_points_at_the_analysis_tool(self, observations: str) -> None:
         assert "prometheus analyze" in observations
 
+    def test_paper_links_resolve(self, paper: str) -> None:
+        for target in re.findall(r"\]\(([^)#][^)]*)\)", paper):
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            assert (PAPER.parent / target).exists(), (
+                f"paper links to missing {target}"
+            )
+
+    def test_paper_cites_the_project_methodology(self, paper: str) -> None:
+        """The paper must carry the framework's own evidence discipline."""
+        assert "mechanism-verified" in paper
+        assert "behavioral" in paper
+        assert "version confound" in paper.lower()
+
+    def test_the_archived_data_is_present(self) -> None:
+        """The analyzer reports and the verification artifact the paper and
+        README cite must be committed."""
+        for name in (
+            "baseline-001-analysis.txt",
+            "run-002-analysis.txt",
+            "run-002-full-analysis.txt",
+            "run-004-analysis.txt",
+            "run-004-artifact-hn-top20.csv",
+        ):
+            assert (DATA / name).exists(), f"missing archived data file {name}"
+
 
 class TestSetupPrerequisites:
     """The Tests section must name what a fresh clone needs before it is green."""
@@ -321,7 +376,7 @@ class TestSetupPrerequisites:
     def test_file_descriptor_limit_is_stated(self, readme: str) -> None:
         section = readme.split("## Tests", 1)[1].split("\n## ", 1)[0]
         assert "ulimit -n" in section
-        assert "EMFILE" in section
+        assert "vector-store handles" in section
 
 
 class TestOperationsDoc:
