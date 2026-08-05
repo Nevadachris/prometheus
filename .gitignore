@@ -46,6 +46,16 @@ data/
 logs/
 *.jsonl
 
+# Run artifacts
+data.bak-*/
+run.log
+nohup.out
+
+# Archived observation data is committed even though data/ and *.jsonl are
+# ignored globally
+!docs/observations/data/
+!docs/observations/data/*.jsonl
+
 # Config with secrets
 config.yaml
 
