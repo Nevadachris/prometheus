@@ -1,0 +1,58 @@
+name: DeployPermit2 RunTest PR Gate
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  runtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run best-effort repository tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Detecting project test harness..."
+
+          if [[ -f package.json ]]; then
+            echo "Detected Node.js project."
+            if node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); process.exit(p.scripts && p.scripts.test ? 0 : 1);"; then
+              npm ci --ignore-scripts || npm install --ignore-scripts
+              npm test -- --ci || npm test
+            else
+              echo "No npm test script configured. Skipping Node tests."
+            fi
+            exit 0
+          fi
+
+          if [[ -f pyproject.toml || -f requirements.txt ]]; then
+            echo "Detected Python project."
+            python -m pip install --upgrade pip
+            if [[ -f requirements.txt ]]; then
+              pip install -r requirements.txt
+            fi
+            if compgen -G "test_*.py" > /dev/null || compgen -G "*_test.py" > /dev/null || [[ -d tests ]]; then
+              pip install pytest
+              pytest -q
+            else
+              echo "No pytest-discoverable tests found. Skipping Python tests."
+            fi
+            exit 0
+          fi
+
+          if [[ -f go.mod ]]; then
+            echo "Detected Go project."
+            go test ./...
+            exit 0
+          fi
+
+          echo "No supported test harness detected. Marking check as pass."
